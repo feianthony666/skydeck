@@ -1,8 +1,11 @@
+import * as THREE from 'three';
+
 /**
- * Custom OpenMapTiles MVT Vector Tile Decoder & High-DPI Canvas2D Cartography Renderer.
- * Renders all world streets (motorway, trunk, primary, secondary, tertiary, minor, residential, service),
- * waterways, water bodies, parks, buildings, aeroways, political borders, and crisp road/city labels
- * with zero blurry raster tiles—even at z=15..19 via exact vector sub-quadrant overzooming.
+ * Custom OpenMapTiles / MapTiler v4 MVT Vector Tile Decoder & GPU-Native Vector Geometry Builder.
+ * - Extracts theme-independent semantic terrain masks (water, vegetation, residential/buildings)
+ *   and GPU-extruded vector line-ribbon BufferGeometry (roads, borders, railways, waterways, aviation).
+ * - Supports instantaneous GPU palette switching between MapTiler Base Light (01a238e0-a121-7062-a771-481942cc8907)
+ *   and MapTiler Base Dark (01a238e4-9827-7968-a666-845835ea5876) with zero tile re-fetch or re-rasterization.
  */
 
 export type VectorTheme = 'maptiler-dark' | 'maptiler-light';
@@ -20,6 +23,73 @@ export interface MvtLayer {
 }
 
 export type ParsedMvtTile = Map<string, MvtLayer>;
+
+export interface GpuThemePalette {
+  land: string;
+  water: string;
+  vegetation: string;
+  residential: string;
+  building: string;
+  river: string;
+  motorway: string;
+  trunk: string;
+  primary: string;
+  secondary: string;
+  minor: string;
+  service: string;
+  rail: string;
+  aviation: string;
+  borderSub: string;
+  borderCountry: string;
+  labelText: string;
+  labelHalo: string;
+}
+
+// Exact colors extracted from:
+// Light: https://api.maptiler.com/maps/01a238e0-a121-7062-a771-481942cc8907/?key=dpyD4FwxbBpi1ejajPmX
+// Dark:  https://api.maptiler.com/maps/01a238e4-9827-7968-a666-845835ea5876/?key=dpyD4FwxbBpi1ejajPmX
+export const GPU_THEME_PALETTES: Record<VectorTheme, GpuThemePalette> = {
+  'maptiler-light': {
+    land: '#f2f2ee', // hsl(60, 13%, 94%)
+    water: '#c8dcea', // hsl(205, 45%, 85%)
+    vegetation: '#c7dfb3', // hsl(94, 41%, 79%)
+    residential: '#dcdcd1', // hsl(60, 13%, 84%)
+    building: '#d6d1c2', // hsl(47, 19%, 80%)
+    river: '#c8dcea', // hsl(205, 45%, 85%)
+    motorway: '#cecfcf', // hsl(199, 1%, 81%)
+    trunk: '#cecfcf',
+    primary: '#cecfcf',
+    secondary: '#d4d5d5',
+    minor: '#dcdddd',
+    service: '#ffffff',
+    rail: '#bdb8b3', // hsl(33, 7%, 72%)
+    aviation: '#ffffff', // hsl(0, 0%, 100%)
+    borderSub: '#f7f7f5',
+    borderCountry: '#ffffff', // hsl(0, 0%, 100%)
+    labelText: '#2b2b2b',
+    labelHalo: '#ffffff',
+  },
+  'maptiler-dark': {
+    land: '#242423', // hsl(58, 2%, 14%)
+    water: '#303436', // hsl(203, 6%, 20%)
+    vegetation: '#2f332d', // hsl(93, 5%, 19%)
+    residential: '#222221', // hsl(46, 2%, 13%)
+    building: '#1f1f1e', // hsl(48, 2%, 12%)
+    river: '#303436', // hsl(203, 6%, 20%)
+    motorway: '#121212', // hsl(358, 0%, 7%)
+    trunk: '#141414',
+    primary: '#161616',
+    secondary: '#191919',
+    minor: '#1b1b1b',
+    service: '#0f0f0f',
+    rail: '#080808', // hsl(358, 0%, 0%)
+    aviation: '#3d3d3d', // hsl(358, 0%, 24%)
+    borderSub: '#363636',
+    borderCountry: '#3b3b3b', // hsl(358, 0%, 23%)
+    labelText: '#b0b0b0', // hsl(358, 0%, 69%)
+    labelHalo: '#141414', // hsl(358, 0%, 8%)
+  },
+};
 
 const textDecoder = new TextDecoder();
 
@@ -257,649 +327,388 @@ export async function parseMvtBuffer(rawBuf: ArrayBuffer): Promise<ParsedMvtTile
   return tile;
 }
 
-interface PaletteSpec {
-  land: string;
-  water: string;
-  waterStroke: string;
-  park: string;
-  landuse: string;
-  buildingFill: string;
-  buildingStroke: string;
-  aerowayApron: string;
-  aerowayRunway: string;
-  roadCasing: string;
-  motorway: string;
-  motorwayCasing: string;
-  trunk: string;
-  primary: string;
-  secondary: string;
-  minor: string;
-  service: string;
-  rail: string;
-  borderCountry: string;
-  borderState: string;
-  labelMain: string;
-  labelCountry?: string;
-  labelCity?: string;
-  labelRoad: string;
-  labelWater: string;
-  labelHalo: string;
-  hideRoadLabels?: boolean;
-  hideNeighborhoodLabels?: boolean;
-}
-
-const PALETTES: Record<VectorTheme, PaletteSpec> = {
-  // Elevated MapTiler Dataviz Dark (lifted blackpoint for crisp macOS/LCD legibility)
-  'maptiler-dark': {
-    land: '#2A3344',
-    water: '#1B2331',
-    waterStroke: '#141923',
-    park: '#242D3D',
-    landuse: '#273040',
-    buildingFill: '#2E384B',
-    buildingStroke: '#232B3A',
-    aerowayApron: '#252E3E',
-    aerowayRunway: '#364258',
-    roadCasing: '#323D52',
-    motorway: '#435068',
-    motorwayCasing: '#2A3344',
-    trunk: '#3E4B63',
-    primary: '#3C4960',
-    secondary: '#374358',
-    minor: '#344054',
-    service: '#303B4E',
-    rail: '#242C3B',
-    borderCountry: '#58677F',
-    borderState: '#4B5970',
-    labelMain: '#94A3B8',
-    labelCountry: '#CBD5E1',
-    labelCity: '#CBD5E1',
-    labelRoad: '#94A3B8',
-    labelWater: '#64748B',
-    labelHalo: '#141923',
-  },
-  // Exact MapTiler style 01a1fd4a-9db0-7483-8059-a7bf73fb9c17 (Dataviz Light)
-  'maptiler-light': {
-    land: '#F7F7F7',
-    water: '#E0E0E2',
-    waterStroke: '#C2C2C4',
-    park: '#EFEFEF',
-    landuse: '#F0F0F0',
-    buildingFill: '#EDEDED',
-    buildingStroke: '#DCDCDC',
-    aerowayApron: '#EAEAEA',
-    aerowayRunway: '#DEDEDE',
-    roadCasing: '#D9D9D9',
-    motorway: '#FFFFFF',
-    motorwayCasing: '#CCCCCC',
-    trunk: '#FFFFFF',
-    primary: '#FFFFFF',
-    secondary: '#FFFFFF',
-    minor: '#FFFFFF',
-    service: '#FAFAFA',
-    rail: '#CCCCCC',
-    borderCountry: '#CFCFCF',
-    borderState: '#D4D4D4',
-    labelMain: '#8C8C8C',
-    labelCountry: '#737373',
-    labelCity: '#6B6B6B',
-    labelRoad: '#8C8C8C',
-    labelWater: '#AFB0B2',
-    labelHalo: '#FFFFFF',
-  },
-};
-
 function tracePolygonsAppend(
   ctx: CanvasRenderingContext2D,
   rings: Array<Array<[number, number]>>,
-  sx: number,
-  ox: number,
-  sy: number,
-  oy: number,
+  sf: number,
 ) {
   for (const ring of rings) {
     if (ring.length < 3) continue;
-    ctx.moveTo(ring[0][0] * sx - ox, ring[0][1] * sy - oy);
+    ctx.moveTo(ring[0][0] * sf, ring[0][1] * sf);
     for (let i = 1; i < ring.length; i++) {
-      ctx.lineTo(ring[i][0] * sx - ox, ring[i][1] * sy - oy);
+      ctx.lineTo(ring[i][0] * sf, ring[i][1] * sf);
     }
     ctx.closePath();
   }
 }
 
-function traceLinesAppend(
-  ctx: CanvasRenderingContext2D,
-  rings: Array<Array<[number, number]>>,
-  sx: number,
-  ox: number,
-  sy: number,
-  oy: number,
-) {
-  for (const line of rings) {
-    if (line.length < 2) continue;
-    ctx.moveTo(line[0][0] * sx - ox, line[0][1] * sy - oy);
-    for (let i = 1; i < line.length; i++) {
-      ctx.lineTo(line[i][0] * sx - ox, line[i][1] * sy - oy);
-    }
-  }
-}
-
-function traceLines(
-  ctx: CanvasRenderingContext2D,
-  rings: Array<Array<[number, number]>>,
-  sx: number,
-  ox: number,
-  sy: number,
-  oy: number,
-) {
-  ctx.beginPath();
-  traceLinesAppend(ctx, rings, sx, ox, sy, oy);
-}
-
 /**
- * Renders a crisp 512x512 world street tile directly from parsed OpenMapTiles MVT data.
- * Supports arbitrary overzooming (z=15..19 rendered directly from z=14 vectors with zero blur!).
+ * Renders a theme-independent Semantic Terrain Mask canvas (512x512):
+ *   R = Water & Rivers
+ *   G = Vegetation (forest, wood, grass, scrub, park)
+ *   B = Built environment (residential ~0.35, buildings/bridges/piers ~0.82)
+ * Colored purely inside the WebGL2 fragment shader so Light/Dark switches in <0.1ms with zero re-rasterization!
  */
-export function renderMvtTileToCanvas(
-  mvt: ParsedMvtTile,
-  z: number,
-  x: number,
-  y: number,
-  srcZ: number,
-  srcX: number,
-  srcY: number,
-  theme: VectorTheme,
-  size = 512,
-): HTMLCanvasElement {
+export function buildSemanticTerrainCanvas(mvt: ParsedMvtTile, size = 512): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  const pal = PALETTES[theme];
 
-  ctx.fillStyle = pal.land;
+  ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, size, size);
+  ctx.globalCompositeOperation = 'lighter';
 
-  const overScale = Math.pow(2, z - srcZ);
-  const subX = (x - srcX * overScale) * size;
-  const subY = (y - srcY * overScale) * size;
-
-  const mapLayer = (name: string) => mvt.get(name);
-  const scaleFactor = (ext: number) => (size * overScale) / ext;
-
-  // 1. Landcover & Parks & Landuse (Batched per style group for 10x faster Canvas2D rasterization)
-  {
-    for (const lname of [
-      'residential',
-      'industrial',
-      'cemetery',
-      'wood',
-      'grass',
-      'forest',
-      'wetland',
-      'leisure',
-      'landcover',
-      'landuse',
-      'park',
-    ]) {
-      const lyr = mapLayer(lname);
-      if (!lyr) continue;
-      const sf = scaleFactor(lyr.extent);
-      const isGreen =
-        lname === 'wood' ||
-        lname === 'grass' ||
-        lname === 'forest' ||
-        lname === 'wetland' ||
-        lname === 'park';
-
-      let hasPark = false;
-      let hasUse = false;
-      for (const f of lyr.features) {
-        if (f.type !== 3) continue;
+  // Channel G: Vegetation / Forests / Grass / Parks
+  ctx.beginPath();
+  let hasVeg = false;
+  for (const lname of ['vegetation', 'forest', 'scrub', 'grass', 'wood', 'park', 'wetland', 'landcover']) {
+    const lyr = mvt.get(lname);
+    if (!lyr) continue;
+    const sf = size / lyr.extent;
+    for (const f of lyr.features) {
+      if (f.type !== 3) continue;
+      if (lname === 'landcover') {
         const cls = String(f.props.class ?? '');
-        if (lname === 'landcover' && cls !== 'wood' && cls !== 'grass' && cls !== 'wetland') continue;
-        if (lname === 'landuse' && cls === 'residential') continue;
-        if (isGreen || cls === 'wood' || cls === 'grass') hasPark = true;
-        else hasUse = true;
+        if (cls !== 'wood' && cls !== 'grass' && cls !== 'wetland') continue;
       }
-      if (hasPark) {
-        ctx.beginPath();
-        for (const f of lyr.features) {
-          if (f.type !== 3) continue;
-          const cls = String(f.props.class ?? '');
-          if (lname === 'landcover' && cls !== 'wood' && cls !== 'grass' && cls !== 'wetland') continue;
-          if (lname === 'landuse' && cls === 'residential') continue;
-          if (isGreen || cls === 'wood' || cls === 'grass') {
-            tracePolygonsAppend(ctx, f.rings, sf, subX, sf, subY);
-          }
-        }
-        ctx.fillStyle = pal.park;
-        ctx.fill('evenodd');
-      }
-      if (hasUse) {
-        ctx.beginPath();
-        for (const f of lyr.features) {
-          if (f.type !== 3) continue;
-          const cls = String(f.props.class ?? '');
-          if (lname === 'landcover' && cls !== 'wood' && cls !== 'grass' && cls !== 'wetland') continue;
-          if (lname === 'landuse' && cls === 'residential') continue;
-          if (!(isGreen || cls === 'wood' || cls === 'grass')) {
-            tracePolygonsAppend(ctx, f.rings, sf, subX, sf, subY);
-          }
-        }
-        ctx.fillStyle = pal.landuse;
-        ctx.fill('evenodd');
-      }
+      tracePolygonsAppend(ctx, f.rings, sf);
+      hasVeg = true;
     }
+  }
+  if (hasVeg) {
+    ctx.fillStyle = 'rgb(0, 220, 0)';
+    ctx.fill('evenodd');
+  }
 
-    // 2. Water bodies & Rivers (Batched fill + stroke)
-    const waterLyr = mapLayer('water');
-    if (waterLyr) {
-      const sf = scaleFactor(waterLyr.extent);
-      ctx.beginPath();
-      let anyWater = false;
-      for (const f of waterLyr.features) {
-        if (f.type !== 3) continue;
-        tracePolygonsAppend(ctx, f.rings, sf, subX, sf, subY);
-        anyWater = true;
-      }
-      if (anyWater) {
-        ctx.fillStyle = pal.water;
-        ctx.fill('evenodd');
-        if (z >= 7) {
-          ctx.strokeStyle = pal.waterStroke;
-          ctx.lineWidth = 1.0;
-          ctx.stroke();
-        }
-      }
+  // Channel B (low): Residential & Landuse
+  ctx.beginPath();
+  let hasRes = false;
+  for (const lname of ['residential', 'industrial', 'landuse']) {
+    const lyr = mvt.get(lname);
+    if (!lyr) continue;
+    const sf = size / lyr.extent;
+    for (const f of lyr.features) {
+      if (f.type !== 3) continue;
+      tracePolygonsAppend(ctx, f.rings, sf);
+      hasRes = true;
     }
+  }
+  if (hasRes) {
+    ctx.fillStyle = 'rgb(0, 0, 96)';
+    ctx.fill('evenodd');
+  }
 
-    const waterwayLyr = mapLayer('waterway');
-    if (waterwayLyr && z >= 6) {
-      const sf = scaleFactor(waterwayLyr.extent);
-      ctx.strokeStyle = pal.water;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.beginPath();
-      let anyRiver = false;
-      for (const f of waterwayLyr.features) {
-        if (f.type !== 2 || String(f.props.class ?? '') !== 'river') continue;
-        traceLinesAppend(ctx, f.rings, sf, subX, sf, subY);
-        anyRiver = true;
-      }
-      if (anyRiver) {
-        ctx.lineWidth = Math.max(1.8, (z - 5) * 0.8);
-        ctx.stroke();
-      }
-      if (z >= 9) {
-        ctx.beginPath();
-        let anyStream = false;
-        for (const f of waterwayLyr.features) {
-          if (f.type !== 2 || String(f.props.class ?? '') === 'river') continue;
-          traceLinesAppend(ctx, f.rings, sf, subX, sf, subY);
-          anyStream = true;
-        }
-        if (anyStream) {
-          ctx.lineWidth = Math.max(1.0, (z - 9) * 0.5);
-          ctx.stroke();
-        }
-      }
+  // Channel B (high): Buildings, Bridges, Piers, Aviation Polygons
+  ctx.beginPath();
+  let hasBldg = false;
+  for (const lname of ['building', 'bridge', 'pier', 'aviation', 'aeroway']) {
+    const lyr = mvt.get(lname);
+    if (!lyr) continue;
+    const sf = size / lyr.extent;
+    for (const f of lyr.features) {
+      if (f.type !== 3) continue;
+      tracePolygonsAppend(ctx, f.rings, sf);
+      hasBldg = true;
     }
+  }
+  if (hasBldg) {
+    ctx.fillStyle = 'rgb(0, 0, 150)';
+    ctx.fill('evenodd');
+  }
 
-    // 3. Global Aeroway / Aviation Layer (Batched)
-    for (const aeroName of ['aviation', 'aviation_line', 'aeroway']) {
-      const aeroLyr = mapLayer(aeroName);
-      if (!aeroLyr || z < 6) continue;
-      const sf = scaleFactor(aeroLyr.extent);
-      ctx.beginPath();
-      let hasPolyRwy = false;
-      for (const f of aeroLyr.features) {
-        if (f.type === 3 && String(f.props.class ?? '') === 'runway') {
-          tracePolygonsAppend(ctx, f.rings, sf, subX, sf, subY);
-          hasPolyRwy = true;
-        }
-      }
-      if (hasPolyRwy) {
-        ctx.fillStyle = pal.aerowayRunway;
-        ctx.fill('evenodd');
-      }
-      ctx.beginPath();
-      let hasPolyApron = false;
-      for (const f of aeroLyr.features) {
-        if (f.type === 3 && String(f.props.class ?? '') !== 'runway') {
-          tracePolygonsAppend(ctx, f.rings, sf, subX, sf, subY);
-          hasPolyApron = true;
-        }
-      }
-      if (hasPolyApron) {
-        ctx.fillStyle = pal.aerowayApron;
-        ctx.fill('evenodd');
-      }
-      for (const f of aeroLyr.features) {
-        if (f.type !== 2) continue;
-        const cls = String(f.props.class ?? '');
-        ctx.strokeStyle = pal.aerowayRunway;
-        ctx.lineCap = 'butt';
-        ctx.lineWidth =
-          cls === 'runway'
-            ? Math.max(2.2, Math.pow(2, z - 12) * 5.5)
-            : Math.max(1.2, Math.pow(2, z - 12) * 2.4);
-        traceLines(ctx, f.rings, sf, subX, sf, subY);
-        ctx.stroke();
-      }
+  // Channel R: Water bodies (drawn with source-over overwrite on R or cleared veg/built beneath water)
+  const waterLyr = mvt.get('water');
+  if (waterLyr) {
+    const sf = size / waterLyr.extent;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.beginPath();
+    let anyWater = false;
+    for (const f of waterLyr.features) {
+      if (f.type !== 3) continue;
+      tracePolygonsAppend(ctx, f.rings, sf);
+      anyWater = true;
     }
-
-    // 4. Buildings (z >= 13, single batched path per tile)
-    const bldgLyr = mapLayer('building');
-    if (bldgLyr && z >= 13) {
-      const sf = scaleFactor(bldgLyr.extent);
-      ctx.beginPath();
-      let anyBldg = false;
-      for (const f of bldgLyr.features) {
-        if (f.type !== 3) continue;
-        tracePolygonsAppend(ctx, f.rings, sf, subX, sf, subY);
-        anyBldg = true;
-      }
-      if (anyBldg) {
-        ctx.fillStyle = pal.buildingFill;
-        ctx.fill('evenodd');
-        if (z >= 14) {
-          ctx.strokeStyle = pal.buildingStroke;
-          ctx.lineWidth = 0.8;
-          ctx.stroke();
-        }
-      }
+    if (anyWater) {
+      ctx.fillStyle = 'rgb(255, 0, 0)';
+      ctx.fill('evenodd');
     }
   }
 
-  // 5. ALL World Streets, Railways & Highways (`road` in MapTiler v4, `transportation` fallback)
-  const transLayers = [mapLayer('road'), mapLayer('railway'), mapLayer('transportation')].filter(
-    (l): l is MvtLayer => Boolean(l),
-  );
-  if (transLayers.length > 0) {
-    const zBoost = z >= 14 ? Math.min(3.4, Math.pow(1.42, z - 14)) : Math.max(0.55, (z - 3) / 10);
+  ctx.globalCompositeOperation = 'source-over';
+  return canvas;
+}
 
-    type RoadBucket = {
-      order: number;
-      width: number;
-      casingWidth: number;
-      color: string;
-      casingColor: string;
-      dashed?: boolean;
-      lines: Array<{rings: Array<Array<[number, number]>>; sf: number}>;
-    };
+/**
+ * Renders a compact, low-workload 2-channel Label Mask canvas (`R = glyph, G = halo`)
+ * with ONLY sparse major country/continent/city labels (no road/POI/minor clutter).
+ * Colored purely in the GPU fragment shader for instant theme swaps.
+ */
+export function buildMinimalLabelCanvas(
+  mvt: ParsedMvtTile,
+  srcZ: number,
+  size = 512,
+): HTMLCanvasElement | null {
+  if (srcZ > 9) return null;
 
-    const buckets = new Map<string, RoadBucket>();
-    const pushRoad = (
-      key: string,
-      order: number,
-      width: number,
-      color: string,
-      casingColor: string,
-      rings: Array<Array<[number, number]>>,
-      sf: number,
-      dashed = false,
-    ) => {
-      let b = buckets.get(key);
-      if (!b) {
-        b = {
-          order,
-          width,
-          casingWidth: width + (width >= 2.0 ? 1.8 : 0.9),
-          color,
-          casingColor,
-          dashed,
-          lines: [],
-        };
-        buckets.set(key, b);
-      }
-      b.lines.push({rings, sf});
-    };
+  const placed: Array<{x0: number; y0: number; x1: number; y1: number}> = [];
+  const items: Array<{text: string; x: number; y: number; font: string}> = [];
 
-    for (const transLyr of transLayers) {
-      const sf = scaleFactor(transLyr.extent);
-      const isRailLayer = transLyr.name === 'railway';
-      for (const f of transLyr.features) {
-        if (f.type !== 2) continue;
-        const cls = String(f.props.class ?? '');
-        if (isRailLayer || cls === 'rail') {
-          if (z >= 9) {
-            pushRoad('rail', 0, Math.max(0.8, 0.9 * zBoost), pal.rail, pal.roadCasing, f.rings, sf, true);
-          }
-        } else if (cls === 'motorway') {
-          pushRoad('motorway', 7, Math.max(2.0, 3.2 * zBoost), pal.motorway, pal.motorwayCasing, f.rings, sf);
-        } else if (cls === 'trunk') {
-          pushRoad('trunk', 6, Math.max(1.6, 2.7 * zBoost), pal.trunk, pal.roadCasing, f.rings, sf);
-        } else if (cls === 'primary') {
-          pushRoad('primary', 5, Math.max(1.3, 2.3 * zBoost), pal.primary, pal.roadCasing, f.rings, sf);
-        } else if (cls === 'secondary' && z >= 8) {
-          pushRoad('secondary', 4, Math.max(1.1, 1.9 * zBoost), pal.secondary, pal.roadCasing, f.rings, sf);
-        } else if (cls === 'tertiary' && z >= 9) {
-          pushRoad('tertiary', 3, Math.max(1.0, 1.6 * zBoost), pal.secondary, pal.roadCasing, f.rings, sf);
-        } else if ((cls === 'minor' || cls === 'street' || cls === 'residential') && z >= 10) {
-          pushRoad('minor', 2, Math.max(0.85, 1.3 * zBoost), pal.minor, pal.roadCasing, f.rings, sf);
-        } else if ((cls === 'service' || cls === 'track' || cls === 'path') && z >= 12) {
-          pushRoad('service', 1, Math.max(0.7, 0.9 * zBoost), pal.service, pal.roadCasing, f.rings, sf);
-        }
-      }
-    }
-
-    const sortedBuckets = Array.from(buckets.values()).sort((a, b) => a.order - b.order);
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    for (const b of sortedBuckets) {
-      if (b.dashed || b.lines.length === 0) continue;
-      if (b.order <= 2 && z < 12) continue;
-      ctx.strokeStyle = b.casingColor;
-      ctx.lineWidth = b.casingWidth;
-      ctx.beginPath();
-      for (const item of b.lines) {
-        traceLinesAppend(ctx, item.rings, item.sf, subX, item.sf, subY);
-      }
-      ctx.stroke();
-    }
-
-    for (const b of sortedBuckets) {
-      if (b.lines.length === 0) continue;
-      if (b.dashed) {
-        ctx.save();
-        ctx.setLineDash([5, 5]);
-        ctx.strokeStyle = b.color;
-        ctx.lineWidth = b.width;
-        ctx.beginPath();
-        for (const item of b.lines) {
-          traceLinesAppend(ctx, item.rings, item.sf, subX, item.sf, subY);
-        }
-        ctx.stroke();
-        ctx.restore();
-      } else {
-        ctx.strokeStyle = b.color;
-        ctx.lineWidth = b.width;
-        ctx.beginPath();
-        for (const item of b.lines) {
-          traceLinesAppend(ctx, item.rings, item.sf, subX, item.sf, subY);
-        }
-        ctx.stroke();
-      }
-    }
-  }
-
-  // 6. Political Boundaries (`country_border`, `country_border_disputed`, `sub_border`, or `boundary`)
-  for (const bName of ['country_border', 'country_border_disputed', 'sub_border', 'boundary']) {
-    const boundLyr = mapLayer(bName);
-    if (!boundLyr) continue;
-    const sf = scaleFactor(boundLyr.extent);
-    ctx.save();
-    for (const f of boundLyr.features) {
-      if (f.type !== 2) continue;
-      if (f.props.maritime === 1) continue;
-      const lvl = Number(f.props.admin_level ?? (bName === 'sub_border' ? 40 : 2));
-      const isCountry = bName === 'country_border' || bName === 'country_border_disputed' || lvl <= 2;
-      if (isCountry) {
-        ctx.strokeStyle = pal.borderCountry;
-        ctx.lineWidth = 1.4;
-        ctx.setLineDash(bName === 'country_border_disputed' ? [3, 4] : [6, 4]);
-      } else if (z >= 4) {
-        ctx.strokeStyle = pal.borderState;
-        ctx.lineWidth = 0.9;
-        ctx.setLineDash([3, 4]);
-      } else {
-        continue;
-      }
-      traceLines(ctx, f.rings, sf, subX, sf, subY);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  // 7. Street Names, Cities & Countries (collision-culled)
-  const placedLabels: Array<{x0: number; y0: number; x1: number; y1: number}> = [];
-  const tryPlaceText = (
-    text: string,
-    cx: number,
-    cy: number,
-    font: string,
-    fill: string,
-    angle = 0,
-  ) => {
-    if (!text || cx < -24 || cy < -16 || cx > size + 24 || cy > size + 16) return;
-    ctx.font = font;
-    const tw = ctx.measureText(text).width + 10;
-    const th = 16;
+  const tryQueue = (text: string, cx: number, cy: number, font: string, maxItems: number) => {
+    if (items.length >= maxItems) return;
+    if (!text || cx < 24 || cy < 16 || cx > size - 24 || cy > size - 16) return;
+    const tw = Math.min(180, text.length * 7.2 + 18);
+    const th = 22;
     const x0 = cx - tw * 0.5;
     const y0 = cy - th * 0.5;
     const x1 = cx + tw * 0.5;
     const y1 = cy + th * 0.5;
-    for (const p of placedLabels) {
+    for (const p of placed) {
       if (!(x1 < p.x0 || x0 > p.x1 || y1 < p.y0 || y0 > p.y1)) return;
     }
-    placedLabels.push({x0, y0, x1, y1});
-
-    ctx.save();
-    ctx.translate(cx, cy);
-    if (angle !== 0) ctx.rotate(angle);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = 3.0;
-    ctx.strokeStyle = pal.labelHalo;
-    ctx.strokeText(text, 0, 0);
-    ctx.fillStyle = fill;
-    ctx.fillText(text, 0, 0);
-    ctx.restore();
+    placed.push({x0, y0, x1, y1});
+    items.push({text, x: cx, y: cy, font});
   };
 
-  // Street names (`road_label` in MapTiler v4, `transportation_name` fallback)
-  const roadNameLyr = mapLayer('road_label') ?? mapLayer('transportation_name');
-  if (roadNameLyr && z >= 12 && !pal.hideRoadLabels) {
-    const sf = scaleFactor(roadNameLyr.extent);
-    for (const f of roadNameLyr.features) {
-      if (f.type !== 2 || f.rings.length === 0) continue;
-      const cls = String(f.props.class ?? '');
-      if (z < 13 && cls !== 'motorway' && cls !== 'trunk' && cls !== 'primary') continue;
-      const name = String(f.props['name:en'] ?? f.props.name ?? f.props.ref ?? '').trim();
-      if (!name) continue;
-      const pts = f.rings[0];
-      if (pts.length < 2) continue;
-      const mid = Math.floor(pts.length / 2);
-      const a = pts[Math.max(0, mid - 1)];
-      const b = pts[Math.min(pts.length - 1, mid)];
-      const ax = a[0] * sf - subX;
-      const ay = a[1] * sf - subY;
-      const bx = b[0] * sf - subX;
-      const by = b[1] * sf - subY;
-      const mx = (ax + bx) * 0.5;
-      const my = (ay + by) * 0.5;
-      let ang = Math.atan2(by - ay, bx - ax);
-      if (ang > Math.PI / 2) ang -= Math.PI;
-      if (ang < -Math.PI / 2) ang += Math.PI;
-      tryPlaceText(
-        name.slice(0, 22),
-        mx,
-        my,
-        '600 10.5px "Inter", system-ui, sans-serif',
-        pal.labelRoad,
-        ang,
-      );
-      if (placedLabels.length >= 24) break;
-    }
-  }
-
-  // City / Country / State / Town / Place names (MapTiler v4 split symbol layers + OpenMapTiles `place`)
-  const placeSpecs: Array<{
-    layer: string;
-    minZ: number;
-    maxZ: number;
-    font: string;
-    color: string;
-  }> = [
-    {layer: 'continent_label', minZ: 1, maxZ: 4, font: '700 13px "Outfit", system-ui, sans-serif', color: pal.labelCountry ?? pal.labelMain},
-    {layer: 'country_label', minZ: 2, maxZ: 7, font: '700 12px "Outfit", system-ui, sans-serif', color: pal.labelCountry ?? pal.labelMain},
-    {layer: 'state_label', minZ: 4, maxZ: 8, font: '600 11px "Inter", system-ui, sans-serif', color: pal.labelMain},
-    {layer: 'city_label', minZ: 4, maxZ: 15, font: '700 12.5px "Outfit", system-ui, sans-serif', color: pal.labelCity ?? pal.labelMain},
-    {layer: 'town_label', minZ: 7, maxZ: 15, font: '600 11px "Inter", system-ui, sans-serif', color: pal.labelCity ?? pal.labelMain},
-    {layer: 'place_label', minZ: 10, maxZ: 16, font: '600 10.5px "Inter", system-ui, sans-serif', color: pal.labelMain},
-    {layer: 'water_centroid', minZ: 2, maxZ: 8, font: 'italic 600 11px "Inter", system-ui, sans-serif', color: pal.labelWater},
+  const specs: Array<{layer: string; minZ: number; maxZ: number; font: string; cap: number}> = [
+    {layer: 'continent_label', minZ: 1, maxZ: 4, font: '700 13px "Plus Jakarta Sans", system-ui, sans-serif', cap: 3},
+    {layer: 'country_label', minZ: 2, maxZ: 7, font: '700 11.5px "Plus Jakarta Sans", system-ui, sans-serif', cap: 6},
+    {layer: 'city_label', minZ: 4, maxZ: 9, font: '600 11.5px "Plus Jakarta Sans", system-ui, sans-serif', cap: 7},
   ];
-  for (const spec of placeSpecs) {
-    if (z < spec.minZ || z > spec.maxZ) continue;
-    const lyr = mapLayer(spec.layer);
+
+  for (const spec of specs) {
+    if (srcZ < spec.minZ || srcZ > spec.maxZ) continue;
+    const lyr = mvt.get(spec.layer);
     if (!lyr) continue;
-    const sf = scaleFactor(lyr.extent);
+    const sf = size / lyr.extent;
     const sorted = [...lyr.features].sort(
       (a, b) => Number(a.props.rank ?? 99) - Number(b.props.rank ?? 99),
     );
     for (const f of sorted) {
       if (f.type !== 1 || f.rings.length === 0) continue;
+      if (spec.layer === 'city_label' && Number(f.props.rank ?? 99) > 4 && srcZ < 7) continue;
       const name = String(f.props['name:en'] ?? f.props.name ?? '').trim();
       if (!name) continue;
       const pt = f.rings[0][0];
       if (!pt) continue;
-      tryPlaceText(name.slice(0, 24), pt[0] * sf - subX, pt[1] * sf - subY, spec.font, spec.color);
-      if (placedLabels.length >= 34) break;
-    }
-    if (placedLabels.length >= 34) break;
-  }
-
-  const placeLyr = mapLayer('place');
-  if (placeLyr && placedLabels.length < 34) {
-    const sf = scaleFactor(placeLyr.extent);
-    const sortedPlaces = [...placeLyr.features].sort(
-      (a, b) => Number(a.props.rank ?? 99) - Number(b.props.rank ?? 99),
-    );
-    for (const f of sortedPlaces) {
-      if (f.type !== 1 || f.rings.length === 0) continue;
-      const cls = String(f.props.class ?? '');
-      if (cls === 'continent' && z > 4) continue;
-      if (cls === 'country' && (z < 2 || z > 7)) continue;
-      if (cls === 'state' && (z < 4 || z > 8)) continue;
-      if ((cls === 'town' || cls === 'village') && z < 8) continue;
-      if (cls === 'suburb' || cls === 'neighbourhood' || cls === 'quarter') {
-        if (pal.hideNeighborhoodLabels || z < 11) continue;
-      }
-      const name = String(f.props['name:en'] ?? f.props.name ?? '').trim();
-      if (!name) continue;
-      const pt = f.rings[0][0];
-      if (!pt) continue;
-      const font =
-        cls === 'country'
-          ? '700 12px "Outfit", system-ui, sans-serif'
-          : cls === 'city'
-            ? '700 12.5px "Outfit", system-ui, sans-serif'
-            : '600 11px "Inter", system-ui, sans-serif';
-      const labelFill =
-        cls === 'country'
-          ? (pal.labelCountry ?? pal.labelMain)
-          : cls === 'city' || cls === 'town'
-            ? (pal.labelCity ?? pal.labelMain)
-            : pal.labelMain;
-      tryPlaceText(name.slice(0, 24), pt[0] * sf - subX, pt[1] * sf - subY, font, labelFill);
-      if (placedLabels.length >= 34) break;
+      tryQueue(name.slice(0, 22), pt[0] * sf, pt[1] * sf, spec.font, 7);
     }
   }
 
+  if (items.length === 0) return null;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 3.2;
+
+  for (const it of items) {
+    ctx.font = it.font;
+    // Green channel = halo mask, Red channel = glyph fill
+    ctx.strokeStyle = 'rgba(0, 255, 0, 0.85)';
+    ctx.strokeText(it.text, it.x, it.y);
+    ctx.fillStyle = 'rgba(255, 0, 0, 1)';
+    ctx.fillText(it.text, it.x, it.y);
+  }
   return canvas;
+}
+
+/**
+ * Class IDs inside GPU Vector Ribbon shader palette (`uPalette[0..10]`):
+ *   0 = river / waterway
+ *   1 = motorway
+ *   2 = trunk
+ *   3 = primary
+ *   4 = secondary / tertiary
+ *   5 = minor / residential
+ *   6 = service / pathway
+ *   7 = railway (dashed)
+ *   8 = aviation_line (runways/taxiways)
+ *   9 = sub_border (dashed)
+ *  10 = country_border (solid or disputed dashed)
+ */
+export function buildVectorRibbonGeometry(mvt: ParsedMvtTile): THREE.BufferGeometry | null {
+  type SegRec = {
+    x0: number;
+    z0: number;
+    x1: number;
+    z1: number;
+    nx: number;
+    nz: number;
+    d0: number;
+    d1: number;
+    cls: number;
+    minZ: number;
+    wBase: number;
+    wZoom: number;
+    dash: number;
+  };
+
+  const segs: SegRec[] = [];
+  const pushPolyline = (
+    rings: Array<Array<[number, number]>>,
+    ext: number,
+    cls: number,
+    minZ: number,
+    wBase: number,
+    wZoom: number,
+    dash: number,
+  ) => {
+    const inv = 1 / ext;
+    for (const line of rings) {
+      if (line.length < 2) continue;
+      let dist = 0;
+      for (let i = 0; i < line.length - 1; i++) {
+        const x0 = line[i][0] * inv - 0.5;
+        const z0 = line[i][1] * inv - 0.5;
+        const x1 = line[i + 1][0] * inv - 0.5;
+        const z1 = line[i + 1][1] * inv - 0.5;
+        const dx = x1 - x0;
+        const dz = z1 - z0;
+        const len = Math.hypot(dx, dz);
+        if (len < 1e-6) continue;
+        // Normal perpendicular in XZ ground plane
+        const nx = -dz / len;
+        const nz = dx / len;
+        const nextDist = dist + len;
+        segs.push({x0, z0, x1, z1, nx, nz, d0: dist, d1: nextDist, cls, minZ, wBase, wZoom, dash});
+        dist = nextDist;
+      }
+    }
+  };
+
+  // 1. Waterways (rivers)
+  const waterLyr = mvt.get('waterway');
+  if (waterLyr) {
+    for (const f of waterLyr.features) {
+      if (f.type !== 2) continue;
+      const isRiver = String(f.props.class ?? '') === 'river';
+      pushPolyline(f.rings, waterLyr.extent, 0, isRiver ? 6 : 10, isRiver ? 1.4 : 0.9, isRiver ? 3.2 : 1.8, 0);
+    }
+  }
+
+  // 2. Roads & Highways (`road` in MapTiler v4, `transportation` fallback)
+  for (const rName of ['road', 'transportation']) {
+    const roadLyr = mvt.get(rName);
+    if (!roadLyr) continue;
+    for (const f of roadLyr.features) {
+      if (f.type !== 2) continue;
+      const cls = String(f.props.class ?? '');
+      if (cls === 'motorway') {
+        pushPolyline(f.rings, roadLyr.extent, 1, 4, 1.4, 5.2, 0);
+      } else if (cls === 'trunk') {
+        pushPolyline(f.rings, roadLyr.extent, 2, 5, 1.2, 4.2, 0);
+      } else if (cls === 'primary') {
+        pushPolyline(f.rings, roadLyr.extent, 3, 7, 1.0, 3.6, 0);
+      } else if (cls === 'secondary' || cls === 'tertiary') {
+        pushPolyline(f.rings, roadLyr.extent, 4, 9.5, 0.85, 2.8, 0);
+      } else if (cls === 'minor' || cls === 'residential' || cls === 'street') {
+        pushPolyline(f.rings, roadLyr.extent, 5, 11.5, 0.7, 2.0, 0);
+      } else if (cls === 'service' || cls === 'track' || cls === 'path') {
+        pushPolyline(f.rings, roadLyr.extent, 6, 13, 0.55, 1.3, 0);
+      }
+    }
+  }
+
+  // 3. Railways
+  const railLyr = mvt.get('railway');
+  if (railLyr) {
+    for (const f of railLyr.features) {
+      if (f.type !== 2) continue;
+      pushPolyline(f.rings, railLyr.extent, 7, 9, 0.7, 1.6, 0.012);
+    }
+  }
+
+  // 4. Aviation lines
+  for (const aName of ['aviation_line', 'aeroway']) {
+    const aLyr = mvt.get(aName);
+    if (!aLyr) continue;
+    for (const f of aLyr.features) {
+      if (f.type !== 2) continue;
+      const isRwy = String(f.props.class ?? '') === 'runway';
+      pushPolyline(f.rings, aLyr.extent, 8, 9, isRwy ? 1.8 : 0.9, isRwy ? 6.5 : 3.2, 0);
+    }
+  }
+
+  // 5. Political Boundaries
+  for (const bName of ['sub_border', 'country_border_disputed', 'country_border', 'boundary']) {
+    const bLyr = mvt.get(bName);
+    if (!bLyr) continue;
+    for (const f of bLyr.features) {
+      if (f.type !== 2) continue;
+      if (f.props.maritime === 1 || f.props.maritime === true) continue;
+      const lvl = Number(f.props.admin_level ?? (bName === 'sub_border' ? 40 : 2));
+      const isCountry = bName === 'country_border' || bName === 'country_border_disputed' || lvl <= 2;
+      if (isCountry) {
+        const disputed = bName === 'country_border_disputed';
+        pushPolyline(f.rings, bLyr.extent, 10, 1, 1.2, 2.6, disputed ? 0.025 : 0);
+      } else {
+        pushPolyline(f.rings, bLyr.extent, 9, 3, 0.85, 1.5, 0.018);
+      }
+    }
+  }
+
+  if (segs.length === 0) return null;
+
+  const vCount = segs.length * 4;
+  const iCount = segs.length * 6;
+  const posArr = new Float32Array(vCount * 3);
+  const normArr = new Float32Array(vCount * 2);
+  const sideDashArr = new Float32Array(vCount * 3); // (side -1/+1, dashCoord, dashPeriod)
+  const specArr = new Float32Array(vCount * 4); // (classId, minZoom, wBase, wZoom)
+  const idxArr = vCount > 65535 ? new Uint32Array(iCount) : new Uint16Array(iCount);
+
+  for (let s = 0; s < segs.length; s++) {
+    const g = segs[s];
+    const vBase = s * 4;
+    const yOff = g.cls * 0.00015;
+
+    const coords: Array<[number, number, number, number]> = [
+      [g.x0, g.z0, -1, g.d0],
+      [g.x0, g.z0, 1, g.d0],
+      [g.x1, g.z1, 1, g.d1],
+      [g.x1, g.z1, -1, g.d1],
+    ];
+
+    for (let k = 0; k < 4; k++) {
+      const vi = vBase + k;
+      posArr[vi * 3] = coords[k][0];
+      posArr[vi * 3 + 1] = yOff;
+      posArr[vi * 3 + 2] = coords[k][1];
+
+      normArr[vi * 2] = g.nx;
+      normArr[vi * 2 + 1] = g.nz;
+
+      sideDashArr[vi * 3] = coords[k][2];
+      sideDashArr[vi * 3 + 1] = coords[k][3];
+      sideDashArr[vi * 3 + 2] = g.dash;
+
+      specArr[vi * 4] = g.cls;
+      specArr[vi * 4 + 1] = g.minZ;
+      specArr[vi * 4 + 2] = g.wBase;
+      specArr[vi * 4 + 3] = g.wZoom;
+    }
+
+    const iBase = s * 6;
+    idxArr[iBase] = vBase;
+    idxArr[iBase + 1] = vBase + 1;
+    idxArr[iBase + 2] = vBase + 2;
+    idxArr[iBase + 3] = vBase;
+    idxArr[iBase + 4] = vBase + 2;
+    idxArr[iBase + 5] = vBase + 3;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geo.setAttribute('aNormal', new THREE.BufferAttribute(normArr, 2));
+  geo.setAttribute('aSideDash', new THREE.BufferAttribute(sideDashArr, 3));
+  geo.setAttribute('aSpec', new THREE.BufferAttribute(specArr, 4));
+  geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
+  return geo;
 }
 
 /**
@@ -910,10 +719,10 @@ export function createFallbackGridCanvas(theme: VectorTheme, size = 256): HTMLCa
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  const pal = PALETTES[theme];
+  const pal = GPU_THEME_PALETTES[theme];
   ctx.fillStyle = pal.land;
   ctx.fillRect(0, 0, size, size);
-  ctx.strokeStyle = theme === 'maptiler-dark' ? 'rgba(255,255,255,0.05)' : 'rgba(15,23,42,0.06)';
+  ctx.strokeStyle = theme === 'maptiler-dark' ? 'rgba(255,255,255,0.04)' : 'rgba(15,23,42,0.045)';
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let i = 0; i <= 4; i++) {

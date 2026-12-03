@@ -44,7 +44,7 @@ const ATTRIBUTION_ITEMS = [
   {
     name: 'MapTiler, OpenStreetMap, Overpass & Cesium Ion',
     badge: 'Cartography & Airfields',
-    desc: 'MapTiler Dataviz Light/Dark vector tiles, runway/taxiway/apron surfaces, hold-short markings, and optional 3D terminal/city buildings.',
+    desc: 'MapTiler Base Light/Dark GPU vector tiles, runway/taxiway/apron surfaces, hold-short markings, and optional 3D terminal/city buildings.',
     href: 'https://www.maptiler.com/copyright/',
   },
 ] as const;

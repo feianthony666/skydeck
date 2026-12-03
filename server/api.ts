@@ -1910,10 +1910,12 @@ export function createApiRouter(): express.Router {
     const lomin = Number(req.query.lomin ?? 98.0);
     const lamax = Number(req.query.lamax ?? 43.0);
     const lomax = Number(req.query.lomax ?? 126.0);
+    const zoom = Number(req.query.zoom ?? 6.0);
+    const includeTrails = !Number.isFinite(zoom) || zoom >= 5.0;
 
-    const key = `${lamin.toFixed(1)},${lomin.toFixed(1)},${lamax.toFixed(1)},${lomax.toFixed(1)}`;
+    const key = `${lamin.toFixed(1)},${lomin.toFixed(1)},${lamax.toFixed(1)},${lomax.toFixed(1)},${includeTrails ? 1 : 0}`;
     const cached = flightsCache.get(key);
-    if (cached && Date.now() - cached.ts < 2500) {
+    if (cached && Date.now() - cached.ts < 2000) {
       res.json({...cached.data, fromServerCache: true});
       return;
     }
@@ -1983,7 +1985,7 @@ export function createApiRouter(): express.Router {
     }
 
     const flights = Array.from(mergedMap.values())
-      .filter((f) => f.lat >= lamin - 2 && f.lat <= lamax + 2 && f.lon >= lomin - 2 && f.lon <= lomax + 2)
+      .filter((f) => f.lat >= lamin - 1.5 && f.lat <= lamax + 1.5 && f.lon >= lomin - 1.5 && f.lon <= lomax + 1.5)
       .sort((a, b) => {
         const aEmerg = a.squawk === '7700' || a.squawk === '7600' || a.squawk === '7500' ? 1 : 0;
         const bEmerg = b.squawk === '7700' || b.squawk === '7600' || b.squawk === '7500' ? 1 : 0;
@@ -1998,9 +2000,11 @@ export function createApiRouter(): express.Router {
 
     for (const f of flights) {
       recordFlightBreadcrumb(f);
-      const history = flightTrailHistory.get(f.icao24 || f.id);
-      if (history && history.length > 1) {
-        f.trail = history.slice(-40);
+      if (includeTrails || isFlaggedOrEmergency(f)) {
+        const history = flightTrailHistory.get(f.icao24 || f.id);
+        if (history && history.length > 1) {
+          f.trail = history.slice(-40);
+        }
       }
     }
 

@@ -784,6 +784,8 @@ async function fetchDirectFlights(params: URLSearchParams): Promise<FlightsRespo
     const lomin = Math.max(-180, Number(params.get('lomin') ?? 98));
     const lamax = Math.min(85, Number(params.get('lamax') ?? 43));
     const lomax = Math.min(180, Number(params.get('lomax') ?? 126));
+    const zoom = Number(params.get('zoom') ?? 6);
+    const includeTrails = !Number.isFinite(zoom) || zoom >= 5.0;
 
     const isGlobal = lamax - lamin >= 150 && lomax - lomin >= 320;
     const noWorker = isNoWorkerModePreferred();
@@ -1103,7 +1105,7 @@ async function fetchDirectFlights(params: URLSearchParams): Promise<FlightsRespo
     }
 
     const flights = Array.from(mergedMap.values())
-      .filter((f) => f.lat >= lamin - 2 && f.lat <= lamax + 2 && f.lon >= lomin - 2 && f.lon <= lomax + 2)
+      .filter((f) => f.lat >= lamin - 1.5 && f.lat <= lamax + 1.5 && f.lon >= lomin - 1.5 && f.lon <= lomax + 1.5)
       .sort((a, b) => {
         const aEmerg = a.squawk === '7700' || a.squawk === '7600' || a.squawk === '7500' ? 1 : 0;
         const bEmerg = b.squawk === '7700' || b.squawk === '7600' || b.squawk === '7500' ? 1 : 0;
@@ -1118,8 +1120,10 @@ async function fetchDirectFlights(params: URLSearchParams): Promise<FlightsRespo
 
     for (const f of flights) {
       recordBrowserBreadcrumb(f);
-      const trail = browserTrailMap.get(f.icao24 || f.id);
-      if (trail && trail.length > 1) f.trail = trail.slice(-40);
+      if (includeTrails || isDirectFlaggedOrEmergency(f)) {
+        const trail = browserTrailMap.get(f.icao24 || f.id);
+        if (trail && trail.length > 1) f.trail = trail.slice(-40);
+      }
     }
 
     if (flights.length > 0) {

@@ -62,9 +62,9 @@ import {Separator} from './ui/separator';
 
 export const DEFAULT_PLANE_LABELS: PlaneLabelSettings = {
   showOnGround: false,
-  showAirlineLogo: true,
+  showAirlineLogo: false,
   showFlightNumber: true,
-  showRoute: true,
+  showRoute: false,
   showModel: false,
   showRegistration: false,
   showModeS: false,
@@ -741,16 +741,18 @@ interface PooledFlightState {
   renderLon: number;
   renderTrack: number;
   renderAltFt: number;
-  fromLat: number;
-  fromLon: number;
-  fromTrack: number;
-  targetLat: number;
-  targetLon: number;
-  targetTrack: number;
+  drLat: number;
+  drLon: number;
+  drTrack: number;
+  errLat: number;
+  errLon: number;
+  errTrack: number;
+  reportedLat: number;
+  reportedLon: number;
+  reportedTrack: number;
+  reportedContactEpoch: number;
   bankRad: number;
-  blendStartMs: number;
-  blendDurationMs: number;
-  lastUpdateMs: number;
+  lastPktMs: number;
 }
 
 interface ScreenHitTarget {
@@ -832,7 +834,6 @@ const _dummyMatrix = new THREE.Matrix4();
 const _dummyQuat = new THREE.Quaternion();
 const _dummyScale = new THREE.Vector3();
 const _tempColor = new THREE.Color();
-const _tempEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
 function worldAltY(altitudeFt: number, onGround: boolean, zoom: number, mercScale: number, pitchDeg: number): number {
   if (pitchDeg <= 12) return 1.65;
@@ -1093,8 +1094,9 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       if (!existing || merged !== existing) map.set(key, merged);
     }
 
-    // Update Flight Pool smoothly without overshoot
+    // Update Flight Pool with continuous dead reckoning + smooth exponential error correction
     const nowMs = performance.now();
+    const nowEpochSec = Date.now() / 1000;
     const pool = flightPoolRef.current;
     const seen = new Set<string>();
     for (const f of flights) {
@@ -1113,55 +1115,74 @@ export const RadarMap: React.FC<RadarMapProps> = ({
                 ? -1
                 : 0;
 
+      // Advance reported coordinate gently by current packet age so planes match real time
+      const pktAgeSec =
+        f.lastContactEpoch > 0
+          ? Math.max(0, Math.min(f.onGround ? 5 : 14, nowEpochSec - f.lastContactEpoch))
+          : 0;
+      const speedFactor = f.onGround ? Math.max(0, Math.min(1, (f.groundSpeedKts - 10) / 28)) : 1;
+      let adjLat = f.lat;
+      let adjLon = f.lon;
+      if (!f.isEstimated && f.groundSpeedKts > (f.onGround ? 12 : 25) && pktAgeSec * speedFactor > 0.05) {
+        const distNm = f.groundSpeedKts * ((pktAgeSec * speedFactor) / 3600);
+        const trkRad = THREE.MathUtils.degToRad(f.trueTrackDeg);
+        adjLat += (distNm / 60) * Math.cos(trkRad);
+        adjLon += ((distNm / 60) * Math.sin(trkRad)) / Math.max(0.15, Math.cos(THREE.MathUtils.degToRad(f.lat)));
+      }
+
       const existing = pool.get(f.id);
       if (existing) {
         existing.sortScore = sortScore;
         const moved =
-          Math.abs(f.lat - existing.targetLat) > 1e-6 ||
-          Math.abs(f.lon - existing.targetLon) > 1e-6 ||
-          Math.abs(f.trueTrackDeg - existing.targetTrack) > 0.2 ||
-          f.lastContactEpoch !== existing.flight.lastContactEpoch;
+          Math.abs(f.lat - existing.reportedLat) > 1e-6 ||
+          Math.abs(f.lon - existing.reportedLon) > 1e-6 ||
+          Math.abs(f.trueTrackDeg - existing.reportedTrack) > 0.2 ||
+          f.lastContactEpoch !== existing.reportedContactEpoch;
         existing.flight = f;
         if (moved) {
-          const jumpDist = Math.hypot(f.lat - existing.renderLat, f.lon - existing.renderLon);
-          if (jumpDist > 1.0) {
-            existing.fromLat = f.lat;
-            existing.fromLon = f.lon;
-            existing.renderLat = f.lat;
-            existing.renderLon = f.lon;
-            existing.fromTrack = f.trueTrackDeg;
+          const jumpDist = Math.hypot(adjLat - existing.renderLat, adjLon - existing.renderLon);
+          if (jumpDist > 1.2) {
+            existing.errLat = 0;
+            existing.errLon = 0;
+            existing.errTrack = 0;
+            existing.renderLat = adjLat;
+            existing.renderLon = adjLon;
             existing.renderTrack = f.trueTrackDeg;
           } else {
-            existing.fromLat = existing.renderLat;
-            existing.fromLon = existing.renderLon;
-            existing.fromTrack = existing.renderTrack;
+            existing.errLat = existing.renderLat - adjLat;
+            existing.errLon = existing.renderLon - adjLon;
+            existing.errTrack = ((existing.renderTrack - f.trueTrackDeg + 540) % 360) - 180;
           }
-          existing.targetLat = f.lat;
-          existing.targetLon = f.lon;
-          existing.targetTrack = f.trueTrackDeg;
+          existing.drLat = adjLat;
+          existing.drLon = adjLon;
+          existing.drTrack = f.trueTrackDeg;
+          existing.reportedLat = f.lat;
+          existing.reportedLon = f.lon;
+          existing.reportedTrack = f.trueTrackDeg;
+          existing.reportedContactEpoch = f.lastContactEpoch;
           existing.renderAltFt = f.altitudeFt;
-          existing.blendStartMs = nowMs;
-          existing.blendDurationMs = 950;
-          existing.lastUpdateMs = nowMs;
+          existing.lastPktMs = nowMs;
         }
       } else {
         pool.set(f.id, {
           flight: f,
           sortScore,
-          renderLat: f.lat,
-          renderLon: f.lon,
+          renderLat: adjLat,
+          renderLon: adjLon,
           renderTrack: f.trueTrackDeg,
           renderAltFt: f.altitudeFt,
-          fromLat: f.lat,
-          fromLon: f.lon,
-          fromTrack: f.trueTrackDeg,
-          targetLat: f.lat,
-          targetLon: f.lon,
-          targetTrack: f.trueTrackDeg,
+          drLat: adjLat,
+          drLon: adjLon,
+          drTrack: f.trueTrackDeg,
+          errLat: 0,
+          errLon: 0,
+          errTrack: 0,
+          reportedLat: f.lat,
+          reportedLon: f.lon,
+          reportedTrack: f.trueTrackDeg,
+          reportedContactEpoch: f.lastContactEpoch,
           bankRad: 0,
-          blendStartMs: nowMs,
-          blendDurationMs: 0,
-          lastUpdateMs: nowMs,
+          lastPktMs: nowMs,
         });
       }
     }
@@ -1413,6 +1434,47 @@ export const RadarMap: React.FC<RadarMapProps> = ({
     stableAnchorRoot.add(hazardsRoot);
     const trailsRoot = new THREE.Group();
     stableAnchorRoot.add(trailsRoot);
+
+    // Pre-allocated batched GPU LineSegments for all flight trails (zero per-flight geometries!)
+    const MAX_BG_TRAIL_SEGS = 90000;
+    const bgTrailPos = new Float32Array(MAX_BG_TRAIL_SEGS * 6);
+    const bgTrailCol = new Float32Array(MAX_BG_TRAIL_SEGS * 6);
+    const bgTrailGeo = new THREE.BufferGeometry();
+    bgTrailGeo.setAttribute('position', new THREE.BufferAttribute(bgTrailPos, 3));
+    bgTrailGeo.setAttribute('color', new THREE.BufferAttribute(bgTrailCol, 3));
+    bgTrailGeo.setDrawRange(0, 0);
+    const bgTrailMat = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const bgTrailLines = new THREE.LineSegments(bgTrailGeo, bgTrailMat);
+    bgTrailLines.frustumCulled = false;
+    bgTrailLines.renderOrder = 8;
+    trailsRoot.add(bgTrailLines);
+
+    const MAX_SEL_TRAIL_SEGS = 24000;
+    const selTrailPos = new Float32Array(MAX_SEL_TRAIL_SEGS * 6);
+    const selTrailCol = new Float32Array(MAX_SEL_TRAIL_SEGS * 6);
+    const selTrailGeo = new THREE.BufferGeometry();
+    selTrailGeo.setAttribute('position', new THREE.BufferAttribute(selTrailPos, 3));
+    selTrailGeo.setAttribute('color', new THREE.BufferAttribute(selTrailCol, 3));
+    selTrailGeo.setDrawRange(0, 0);
+    const selTrailMat = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.96,
+      depthWrite: false,
+    });
+    const selTrailLines = new THREE.LineSegments(selTrailGeo, selTrailMat);
+    selTrailLines.frustumCulled = false;
+    selTrailLines.renderOrder = 11;
+    trailsRoot.add(selTrailLines);
+
+    const routeDashGroup = new THREE.Group();
+    trailsRoot.add(routeDashGroup);
+
     const cloudsRoot = new THREE.Group();
     stableAnchorRoot.add(cloudsRoot);
     const precipRoot = new THREE.Group();
@@ -1442,15 +1504,27 @@ export const RadarMap: React.FC<RadarMapProps> = ({
     airfieldStore.preloadCatalogAirfields(myToLat(initCam.my), mxToLon(initCam.mx));
 
     // Aircraft GPU Pools:
-    // 1) Batched Single-Draw-Call 2D Aircraft Sprite Atlas InstancedMesh (5,000+ planes @ 60fps!)
-    const MAX_2D_PLANES = 16000;
+    // 1) WebGL2 Attribute-Driven InstancedBufferGeometry Aircraft Sprites (rotation & scale in GLSL!)
+    const MAX_2D_PLANES = 24000;
     const atlas = get2DAircraftSpriteAtlas(maxAniso);
-    const unitSpriteGeo = new THREE.PlaneGeometry(1, 1);
-    unitSpriteGeo.rotateX(-Math.PI / 2);
-    const cellAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_2D_PLANES), 1);
-    const fillAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_2D_PLANES * 3), 3);
-    unitSpriteGeo.setAttribute('aCell', cellAttr);
-    unitSpriteGeo.setAttribute('aFillColor', fillAttr);
+    const baseSpriteQuad = new THREE.PlaneGeometry(1, 1);
+    baseSpriteQuad.rotateX(-Math.PI / 2);
+    const plane2DGeo = new THREE.InstancedBufferGeometry();
+    plane2DGeo.index = baseSpriteQuad.index;
+    plane2DGeo.attributes.position = baseSpriteQuad.attributes.position;
+    plane2DGeo.attributes.uv = baseSpriteQuad.attributes.uv;
+    baseSpriteQuad.dispose();
+
+    const instPosAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_2D_PLANES * 3), 3);
+    instPosAttr.setUsage(THREE.DynamicDrawUsage);
+    const instMetaAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_2D_PLANES * 4), 4);
+    instMetaAttr.setUsage(THREE.DynamicDrawUsage);
+    const instColorAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_2D_PLANES * 3), 3);
+    instColorAttr.setUsage(THREE.DynamicDrawUsage);
+    plane2DGeo.setAttribute('aInstPos', instPosAttr);
+    plane2DGeo.setAttribute('aInstMeta', instMetaAttr);
+    plane2DGeo.setAttribute('aInstColor', instColorAttr);
+    plane2DGeo.instanceCount = 0;
 
     const spriteAtlasMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -1458,17 +1532,23 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         uCellCount: {value: atlas.cellCount},
       },
       vertexShader: `
-        attribute float aCell;
-        attribute vec3 aFillColor;
+        attribute vec3 aInstPos;
+        attribute vec4 aInstMeta;
+        attribute vec3 aInstColor;
         varying vec2 vUv;
         varying float vCell;
         varying vec3 vFill;
         void main() {
           vUv = uv;
-          vCell = aCell;
-          vFill = aFillColor;
-          vec4 mvPos = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
-          gl_Position = projectionMatrix * mvPos;
+          vCell = aInstMeta.z;
+          vFill = aInstColor;
+          float rot = aInstMeta.x;
+          float sz = aInstMeta.y;
+          float c = cos(rot);
+          float s = sin(rot);
+          vec3 p = position * sz;
+          vec3 worldP = aInstPos + vec3(p.x * c + p.z * s, p.y, -p.x * s + p.z * c);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(worldP, 1.0);
         }
       `,
       fragmentShader: `
@@ -1491,24 +1571,40 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       depthTest: false,
       depthWrite: false,
     });
-    const plane2DInst = new THREE.InstancedMesh(unitSpriteGeo, spriteAtlasMat, MAX_2D_PLANES);
+    const plane2DInst = new THREE.Mesh(plane2DGeo, spriteAtlasMat);
     plane2DInst.frustumCulled = false;
     plane2DInst.renderOrder = 21;
-    plane2DInst.count = 0;
     aircraftRoot.add(plane2DInst);
 
     const MAX_RING_INSTANCES = 512;
-    const ringGeo = new THREE.RingGeometry(0.62, 0.74, 24);
-    ringGeo.rotateX(-Math.PI / 2);
+    const baseRingQuad = new THREE.RingGeometry(0.62, 0.74, 24);
+    baseRingQuad.rotateX(-Math.PI / 2);
+    const ringGeo = new THREE.InstancedBufferGeometry();
+    ringGeo.index = baseRingQuad.index;
+    ringGeo.attributes.position = baseRingQuad.attributes.position;
+    baseRingQuad.dispose();
+
+    const ringPosAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_RING_INSTANCES * 3), 3);
+    ringPosAttr.setUsage(THREE.DynamicDrawUsage);
+    const ringSizeAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_RING_INSTANCES), 1);
+    ringSizeAttr.setUsage(THREE.DynamicDrawUsage);
     const ringColorAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_RING_INSTANCES * 3), 3);
+    ringColorAttr.setUsage(THREE.DynamicDrawUsage);
+    ringGeo.setAttribute('aRingPos', ringPosAttr);
+    ringGeo.setAttribute('aRingSize', ringSizeAttr);
     ringGeo.setAttribute('aRingCol', ringColorAttr);
+    ringGeo.instanceCount = 0;
+
     const ringInstMat = new THREE.ShaderMaterial({
       vertexShader: `
+        attribute vec3 aRingPos;
+        attribute float aRingSize;
         attribute vec3 aRingCol;
         varying vec3 vCol;
         void main() {
           vCol = aRingCol;
-          gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+          vec3 worldP = aRingPos + position * aRingSize;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(worldP, 1.0);
         }
       `,
       fragmentShader: `
@@ -1521,10 +1617,9 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       depthTest: false,
       depthWrite: false,
     });
-    const ringInst = new THREE.InstancedMesh(ringGeo, ringInstMat, MAX_RING_INSTANCES);
+    const ringInst = new THREE.Mesh(ringGeo, ringInstMat);
     ringInst.frustumCulled = false;
     ringInst.renderOrder = 20;
-    ringInst.count = 0;
     aircraftRoot.add(ringInst);
 
     const stemMat = new THREE.LineBasicMaterial({color: '#38BDF8', transparent: true, opacity: 0.55});
@@ -2250,15 +2345,19 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       }
     };
 
+    const domTransformCache = new WeakMap<HTMLElement, {tx: string; op: string}>();
+
     const rebuildTrails = (anchorMx: number, anchorMy: number, is3D: boolean, camZoom: number, bounds: GeoBounds) => {
-      clearGroup(trailsRoot);
+      clearGroup(routeDashGroup);
       selectedLastTrailPt = null;
       selectedTrailSegsRef.current = [];
+      let bgSegCount = 0;
+      let selSegCount = 0;
       const s = settingsRef.current;
       const sel = selectedFlightRef.current;
       const iso = isolateSelectedRef.current;
 
-      const drawFlightTrail = (f: LiveFlight, isSel: boolean) => {
+      const drawFlightTrail = (f: LiveFlight, isSel: boolean, isPrioritySel: boolean) => {
         const key = f.icao24 || f.id;
         const detailPts =
           isSel && (selectedDetailRef.current?.trail?.length ?? 0) > 1
@@ -2283,88 +2382,183 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           const lastChain = chains[chains.length - 1];
           selectedLastTrailPt = lastChain[lastChain.length - 1] ?? null;
         }
+
         for (const chain of chains) {
           if (chain.length < 2) continue;
-          const pos: number[] = [];
-          const col: number[] = [];
-          for (let i = 0; i < chain.length; i++) {
-            const pt = chain[i];
-            const x = (lonToMx(pt.lon) - anchorMx) * MERCATOR_WORLD_M;
-            const z = (latToMy(pt.lat) - anchorMy) * MERCATOR_WORLD_M;
-            const y = is3D
-              ? worldAltY(pt.altFt, pt.altFt < 80, camZoom, mercatorScaleAtLat(pt.lat), 40)
-              : isSel
+          const step = !isPrioritySel && camZoom < 8.5 && chain.length > 24 ? 2 : 1;
+
+          let prevIdx = 0;
+          for (let i = step; i < chain.length; i += step) {
+            const pt0 = chain[prevIdx];
+            const pt1 = chain[i];
+            prevIdx = i;
+
+            const x0 = (lonToMx(pt0.lon) - anchorMx) * MERCATOR_WORLD_M;
+            const z0 = (latToMy(pt0.lat) - anchorMy) * MERCATOR_WORLD_M;
+            const y0 = is3D
+              ? worldAltY(pt0.altFt, pt0.altFt < 80, camZoom, mercatorScaleAtLat(pt0.lat), 40)
+              : isPrioritySel
                 ? 1.5
                 : 1.25;
-            pos.push(x, y, z);
-            const [r, g, b] = geofsAltitudeRgbNorm(pt.altFt);
-            col.push(r, g, b);
+            const [r0, g0, b0] = geofsAltitudeRgbNorm(pt0.altFt);
 
-            if (isSel && i < chain.length - 1) {
-              const nxt = chain[i + 1];
-              const yNext = is3D
-                ? worldAltY(nxt.altFt, nxt.altFt < 80, camZoom, mercatorScaleAtLat(nxt.lat), 40)
-                : 1.5;
+            const x1 = (lonToMx(pt1.lon) - anchorMx) * MERCATOR_WORLD_M;
+            const z1 = (latToMy(pt1.lat) - anchorMy) * MERCATOR_WORLD_M;
+            const y1 = is3D
+              ? worldAltY(pt1.altFt, pt1.altFt < 80, camZoom, mercatorScaleAtLat(pt1.lat), 40)
+              : isPrioritySel
+                ? 1.5
+                : 1.25;
+            const [r1, g1, b1] = geofsAltitudeRgbNorm(pt1.altFt);
+
+            if (isPrioritySel) {
+              if (selSegCount < MAX_SEL_TRAIL_SEGS) {
+                const off = selSegCount * 6;
+                selTrailPos[off] = x0;
+                selTrailPos[off + 1] = y0;
+                selTrailPos[off + 2] = z0;
+                selTrailPos[off + 3] = x1;
+                selTrailPos[off + 4] = y1;
+                selTrailPos[off + 5] = z1;
+                selTrailCol[off] = r0;
+                selTrailCol[off + 1] = g0;
+                selTrailCol[off + 2] = b0;
+                selTrailCol[off + 3] = r1;
+                selTrailCol[off + 4] = g1;
+                selTrailCol[off + 5] = b1;
+                selSegCount++;
+              }
+            } else {
+              if (bgSegCount < MAX_BG_TRAIL_SEGS) {
+                const off = bgSegCount * 6;
+                bgTrailPos[off] = x0;
+                bgTrailPos[off + 1] = y0;
+                bgTrailPos[off + 2] = z0;
+                bgTrailPos[off + 3] = x1;
+                bgTrailPos[off + 4] = y1;
+                bgTrailPos[off + 5] = z1;
+                bgTrailCol[off] = r0;
+                bgTrailCol[off + 1] = g0;
+                bgTrailCol[off + 2] = b0;
+                bgTrailCol[off + 3] = r1;
+                bgTrailCol[off + 4] = g1;
+                bgTrailCol[off + 5] = b1;
+                bgSegCount++;
+              }
+            }
+
+            if (isSel) {
               const matchedSpd0 =
-                detailPts.find((dp) => Math.abs(dp.lat - pt.lat) < 0.05 && Math.abs(dp.lon - pt.lon) < 0.05)?.speedKts ??
+                detailPts.find((dp) => Math.abs(dp.lat - pt0.lat) < 0.05 && Math.abs(dp.lon - pt0.lon) < 0.05)?.speedKts ??
                 f.groundSpeedKts;
               const matchedSpd1 =
-                detailPts.find((dp) => Math.abs(dp.lat - nxt.lat) < 0.05 && Math.abs(dp.lon - nxt.lon) < 0.05)?.speedKts ??
+                detailPts.find((dp) => Math.abs(dp.lat - pt1.lat) < 0.05 && Math.abs(dp.lon - pt1.lon) < 0.05)?.speedKts ??
                 f.groundSpeedKts;
               selectedTrailSegsRef.current.push({
-                lat0: pt.lat,
-                lon0: pt.lon,
-                alt0: pt.altFt,
+                lat0: pt0.lat,
+                lon0: pt0.lon,
+                alt0: pt0.altFt,
                 spd0: matchedSpd0,
-                lat1: nxt.lat,
-                lon1: nxt.lon,
-                alt1: nxt.altFt,
+                lat1: pt1.lat,
+                lon1: pt1.lon,
+                alt1: pt1.altFt,
                 spd1: matchedSpd1,
-                y0: y,
-                y1: yNext,
+                y0,
+                y1,
               });
             }
           }
-          const geo = new THREE.BufferGeometry();
-          geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-          geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-          const mat = new THREE.LineBasicMaterial({
-            vertexColors: true,
-            transparent: true,
-            opacity: isSel ? 0.96 : 0.72,
-          });
-          const line = new THREE.Line(geo, mat);
-          line.renderOrder = isSel ? 11 : 8;
-          trailsRoot.add(line);
+
+          if (prevIdx < chain.length - 1) {
+            const pt0 = chain[prevIdx];
+            const pt1 = chain[chain.length - 1];
+            const x0 = (lonToMx(pt0.lon) - anchorMx) * MERCATOR_WORLD_M;
+            const z0 = (latToMy(pt0.lat) - anchorMy) * MERCATOR_WORLD_M;
+            const y0 = is3D
+              ? worldAltY(pt0.altFt, pt0.altFt < 80, camZoom, mercatorScaleAtLat(pt0.lat), 40)
+              : isPrioritySel
+                ? 1.5
+                : 1.25;
+            const [r0, g0, b0] = geofsAltitudeRgbNorm(pt0.altFt);
+            const x1 = (lonToMx(pt1.lon) - anchorMx) * MERCATOR_WORLD_M;
+            const z1 = (latToMy(pt1.lat) - anchorMy) * MERCATOR_WORLD_M;
+            const y1 = is3D
+              ? worldAltY(pt1.altFt, pt1.altFt < 80, camZoom, mercatorScaleAtLat(pt1.lat), 40)
+              : isPrioritySel
+                ? 1.5
+                : 1.25;
+            const [r1, g1, b1] = geofsAltitudeRgbNorm(pt1.altFt);
+            if (isPrioritySel && selSegCount < MAX_SEL_TRAIL_SEGS) {
+              const off = selSegCount * 6;
+              selTrailPos[off] = x0;
+              selTrailPos[off + 1] = y0;
+              selTrailPos[off + 2] = z0;
+              selTrailPos[off + 3] = x1;
+              selTrailPos[off + 4] = y1;
+              selTrailPos[off + 5] = z1;
+              selTrailCol[off] = r0;
+              selTrailCol[off + 1] = g0;
+              selTrailCol[off + 2] = b0;
+              selTrailCol[off + 3] = r1;
+              selTrailCol[off + 4] = g1;
+              selTrailCol[off + 5] = b1;
+              selSegCount++;
+            } else if (!isPrioritySel && bgSegCount < MAX_BG_TRAIL_SEGS) {
+              const off = bgSegCount * 6;
+              bgTrailPos[off] = x0;
+              bgTrailPos[off + 1] = y0;
+              bgTrailPos[off + 2] = z0;
+              bgTrailPos[off + 3] = x1;
+              bgTrailPos[off + 4] = y1;
+              bgTrailPos[off + 5] = z1;
+              bgTrailCol[off] = r0;
+              bgTrailCol[off + 1] = g0;
+              bgTrailCol[off + 2] = b0;
+              bgTrailCol[off + 3] = r1;
+              bgTrailCol[off + 4] = g1;
+              bgTrailCol[off + 5] = b1;
+              bgSegCount++;
+            }
+          }
         }
       };
 
       const showSelTrails =
         selectedFlightTrailsOnlyRef.current || iso || s.flightPathMode !== 'off';
       if (showSelTrails) {
-        if (sel) drawFlightTrail(sel, true);
+        if (sel) drawFlightTrail(sel, true, true);
         const selIds = selectedFlightIdsRef.current;
         if (selIds.size > 0) {
           for (const f of flightsRef.current) {
             if (f.id !== sel?.id && selIds.has(f.id)) {
-              drawFlightTrail(f, false);
+              drawFlightTrail(f, false, true);
             }
           }
         }
       }
 
-      if (s.flightPathMode === 'all' && !iso) {
+      if (s.flightPathMode === 'all' && !iso && camZoom >= 5.2) {
         let count = 0;
-        const maxBg = camZoom >= 8 ? 140 : 60;
+        const maxBg = camZoom >= 8.5 ? 130 : 65;
         const selIds = selectedFlightIdsRef.current;
         for (const f of flightsRef.current) {
           if (count >= maxBg) break;
           if (f.onGround || f.id === sel?.id || selIds.has(f.id)) continue;
           if (f.lat < bounds.south || f.lat > bounds.north || f.lon < bounds.west || f.lon > bounds.east) continue;
-          drawFlightTrail(f, false);
+          drawFlightTrail(f, false, false);
           count++;
         }
       }
+
+      selTrailGeo.setDrawRange(0, selSegCount * 2);
+      (selTrailGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (selTrailGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+      selTrailLines.visible = selSegCount > 0;
+
+      bgTrailGeo.setDrawRange(0, bgSegCount * 2);
+      (bgTrailGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (bgTrailGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+      bgTrailLines.visible = bgSegCount > 0;
 
       if (sel && iso && !plannedRouteRef.current) {
         const destCode = (selectedDetailRef.current?.destinationIata || sel.destination || '').toUpperCase();
@@ -2391,7 +2585,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           });
           const pLine = new THREE.Line(pGeo, pMat);
           pLine.computeLineDistances();
-          trailsRoot.add(pLine);
+          routeDashGroup.add(pLine);
         }
       }
 
@@ -2404,7 +2598,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         const rMat = new THREE.LineDashedMaterial({color: '#D946EF', dashSize: 15000, gapSize: 9000});
         const rLine = new THREE.Line(rGeo, rMat);
         rLine.computeLineDistances();
-        trailsRoot.add(rLine);
+        routeDashGroup.add(rLine);
       }
     };
 
@@ -2543,10 +2737,11 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       const effectiveStyle = resolveEffectiveStyle();
       const isNightTerrain = effectiveStyle === 'maptiler-dark';
       (scene.background as THREE.Color).set(
-        isNightTerrain ? '#2A3344' : '#f7f7f7',
+        isNightTerrain ? '#242423' : '#f2f2ee',
       );
 
       const {mPerPx, w, h} = syncCameraTransform();
+      tileManager.syncZoomAndTheme(cam.zoom, mPerPx, effectiveStyle);
       const originMx = cam.mx;
       const originMy = cam.my;
       const is3D = cam.pitchDeg > 10;
@@ -2573,18 +2768,20 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         (worldAnchorRef.my - originMy) * MERCATOR_WORLD_M,
       );
 
-      // Debounced bounds notification to parent app (for API traffic & airport queries)
+      // Debounced bounds notification to parent app (with +8% margin for smooth panning)
       if (nowMs - lastBoundsEmitMs > 360) {
         const bKey = `${cam.mx.toFixed(4)}|${cam.my.toFixed(4)}|${cam.zoom.toFixed(1)}`;
         if (bKey !== lastEmittedKey) {
           lastEmittedKey = bKey;
           lastBoundsEmitMs = nowMs;
+          const latPad = Math.max(0.15, (bounds.north - bounds.south) * 0.08);
+          const lonPad = Math.max(0.2, (bounds.east - bounds.west) * 0.08);
           onBoundsRef.current(
             {
-              lamin: bounds.south,
-              lomin: bounds.west,
-              lamax: bounds.north,
-              lomax: bounds.east,
+              lamin: Math.max(-85, bounds.south - latPad),
+              lomin: Math.max(-180, bounds.west - lonPad),
+              lamax: Math.min(85, bounds.north + latPad),
+              lomax: Math.min(180, bounds.east + lonPad),
             },
             cam.zoom,
           );
@@ -2903,7 +3100,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         precipLines.visible = false;
       }
 
-      // 4) Update Live Aircraft (Unlimited batched 2D InstancedMesh + 3D Banked World Pool)
+      // 4) Update Live Aircraft (WebGL2 Attribute-Driven InstancedBufferGeometry + Close-Up 3D Pool)
       const selIds = selectedFlightIdsRef.current;
       const activeFlights = selectFlightsForZoomAndRegion(
         flightsRef.current,
@@ -2921,7 +3118,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       let used3DCount = 0;
       let inst2DCount = 0;
       let ringCount = 0;
-      const MAX_3D_MODELS = isSoftwareGl ? 72 : cam.zoom >= 9.5 ? 180 : 96;
+      const MAX_3D_MODELS = isSoftwareGl ? 12 : cam.zoom >= 10.0 ? 48 : 8;
 
       const selId = selectedFlightRef.current?.id ?? null;
       const useAirnavYellow = s.aircraft3DStyle === 'airnav-yellow';
@@ -2974,6 +3171,8 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       let selLivePos: {wx: number; wy: number; wz: number} | null = null;
       const nowEpochReal = Date.now() / 1000;
       const apCodeMap = unifiedAirportCodeMapRef.current;
+      const errPosDecay = Math.exp(-3.4 * dt);
+      const errTrkDecay = Math.exp(-5.0 * dt);
 
       for (let i = 0; i < sortedForDraw.length; i++) {
         const f = sortedForDraw[i];
@@ -3011,37 +3210,32 @@ export const RadarMap: React.FC<RadarMapProps> = ({
             }
           }
         } else {
-          const t =
-            entry.blendDurationMs > 0
-              ? Math.min(1, Math.max(0, (nowMs - entry.blendStartMs) / entry.blendDurationMs))
-              : 1;
-          const ease = 1 - Math.pow(1 - t, 3);
-
-          const dataAgeSec =
-            f.lastContactEpoch > 0
-              ? Math.max(0, Math.min(28, nowEpochReal - f.lastContactEpoch))
-              : Math.max(0, Math.min(10, (nowMs - entry.lastUpdateMs) / 1000));
-          const speedFactor = f.onGround ? Math.max(0, Math.min(1, (f.groundSpeedKts - 10) / 28)) : 1;
-          const glideSec = (f.onGround ? Math.min(6, dataAgeSec) : dataAgeSec) * speedFactor;
-
-          let extLat = entry.targetLat;
-          let extLon = entry.targetLon;
-          if (!f.isEstimated && f.groundSpeedKts > (f.onGround ? 12 : 25) && glideSec > 0.02) {
-            const distNm = f.groundSpeedKts * (glideSec / 3600);
-            const trkRad = THREE.MathUtils.degToRad(entry.targetTrack);
-            extLat += (distNm / 60) * Math.cos(trkRad);
-            extLon += ((distNm / 60) * Math.sin(trkRad)) / Math.max(0.15, Math.cos(THREE.MathUtils.degToRad(entry.targetLat)));
+          // 60fps Continuous Velocity Extrapolation (Dead Reckoning) + Smooth Error Correction
+          const ageSincePktSec = (nowMs - entry.lastPktMs) / 1000;
+          const maxDrSec = f.onGround ? 6 : 26;
+          if (!f.isEstimated && ageSincePktSec < maxDrSec && f.groundSpeedKts > (f.onGround ? 12 : 25)) {
+            const speedFactor = f.onGround ? Math.max(0, Math.min(1, (f.groundSpeedKts - 10) / 28)) : 1;
+            const distNm = f.groundSpeedKts * speedFactor * (dt / 3600);
+            const trkRad = THREE.MathUtils.degToRad(entry.drTrack);
+            entry.drLat = THREE.MathUtils.clamp(entry.drLat + (distNm / 60) * Math.cos(trkRad), -84.9, 84.9);
+            entry.drLon +=
+              ((distNm / 60) * Math.sin(trkRad)) /
+              Math.max(0.15, Math.cos(THREE.MathUtils.degToRad(entry.drLat)));
+            if (entry.drLon > 180) entry.drLon -= 360;
+            else if (entry.drLon < -180) entry.drLon += 360;
           }
 
-          nextLat = entry.fromLat + (extLat - entry.fromLat) * ease;
-          nextLon = entry.fromLon + (extLon - entry.fromLon) * ease;
-          const angDelta = ((entry.targetTrack - entry.fromTrack + 540) % 360) - 180;
-          nextTrack = (entry.fromTrack + angDelta * ease + 360) % 360;
+          entry.errLat *= errPosDecay;
+          entry.errLon *= errPosDecay;
+          entry.errTrack *= errTrkDecay;
+
+          nextLat = entry.drLat + entry.errLat;
+          nextLon = entry.drLon + entry.errLon;
+          nextTrack = (entry.drTrack + entry.errTrack + 360) % 360;
         }
 
         const stepTrackDelta = ((nextTrack - entry.renderTrack + 540) % 360) - 180;
-        const targetAngDelta = ((entry.targetTrack - entry.fromTrack + 540) % 360) - 180;
-        const turnSignal = Math.abs(stepTrackDelta) > 0.01 ? stepTrackDelta / Math.max(0.016, dt) : targetAngDelta * 0.4;
+        const turnSignal = Math.abs(stepTrackDelta) > 0.005 ? stepTrackDelta / Math.max(0.016, dt) : entry.errTrack * 0.6;
         const targetBankRad = f.onGround ? 0 : THREE.MathUtils.clamp(turnSignal * 0.018, -0.45, 0.45);
         entry.bankRad = THREE.MathUtils.damp(entry.bankRad, targetBankRad, 6.0, dt);
 
@@ -3078,7 +3272,9 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           ),
         );
 
-        const renderAs3D = is3D && (isSelected || used3DCount < MAX_3D_MODELS);
+        const renderAs3D =
+          is3D &&
+          (isSelected || Boolean(emerg) || (cam.zoom >= 10.0 && used3DCount < MAX_3D_MODELS));
         let hitRadiusPx = Math.max(16, iconPx * 0.75);
 
         if (renderAs3D) {
@@ -3135,11 +3331,10 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           }
         } else if (inst2DCount < MAX_2D_PLANES) {
           const worldSize = Math.max((f.onGround ? 36 : 42) * mScale, iconPx * mPerPx);
-          _tempEuler.set(0, -THREE.MathUtils.degToRad(nextTrack), 0);
-          _dummyQuat.setFromEuler(_tempEuler);
-          _dummyScale.set(worldSize, 1, worldSize);
-          _dummyMatrix.compose(_projVec.set(wx, wy, wz), _dummyQuat, _dummyScale);
-          plane2DInst.setMatrixAt(inst2DCount, _dummyMatrix);
+          const rotRad = -THREE.MathUtils.degToRad(nextTrack);
+          const cellIdx = atlas.getCellIndex(f.aircraftType, f.callsign);
+          instPosAttr.setXYZ(inst2DCount, wx, wy, wz);
+          instMetaAttr.setXYZW(inst2DCount, rotRad, worldSize, cellIdx, 0);
 
           const iconFill = emerg
             ? '#EF4444'
@@ -3153,22 +3348,19 @@ export const RadarMap: React.FC<RadarMapProps> = ({
                     ? '#22D3EE'
                     : '#F9D949';
           _tempColor.set(iconFill);
-          cellAttr.setX(inst2DCount, atlas.getCellIndex(f.aircraftType, f.callsign));
-          fillAttr.setXYZ(inst2DCount, _tempColor.r, _tempColor.g, _tempColor.b);
+          instColorAttr.setXYZ(inst2DCount, _tempColor.r, _tempColor.g, _tempColor.b);
           inst2DCount++;
 
           if ((emerg || isSelected || dbMeta?.kind === 'LADD') && ringCount < MAX_RING_INSTANCES) {
-            _dummyQuat.identity();
-            _dummyScale.set(worldSize, 1, worldSize);
-            _dummyMatrix.compose(_projVec.set(wx, wy - 0.04, wz), _dummyQuat, _dummyScale);
-            ringInst.setMatrixAt(ringCount, _dummyMatrix);
+            ringPosAttr.setXYZ(ringCount, wx, wy - 0.04, wz);
+            ringSizeAttr.setX(ringCount, worldSize);
             _tempColor.set(emerg ? '#EF4444' : isSelected ? '#F59E0B' : '#A855F7');
             ringColorAttr.setXYZ(ringCount, _tempColor.r, _tempColor.g, _tempColor.b);
             ringCount++;
           }
         }
 
-        // Screen-space projection for fast picking (labels built ONLY at ~8Hz!)
+        // Screen-space projection for fast picking + zoom-dependent HUD label LOD (~8Hz)
         _projVec.set(wx, wy, wz).project(camera);
         if (_projVec.z >= -1 && _projVec.z <= 1) {
           const sx = (_projVec.x * 0.5 + 0.5) * w;
@@ -3176,55 +3368,65 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           if (sx >= -40 && sy >= -40 && sx <= w + 40 && sy <= h + 40) {
             nextHits.push({x: sx, y: sy, r: hitRadiusPx, flight: f});
 
-            if (shouldSyncHud && candidateTags.length < 280) {
+            if (shouldSyncHud && candidateTags.length < 180) {
+              const allowLowZoomTag = cam.zoom >= 5.5 || isSelected || Boolean(emerg);
               const allowGroundLbl = plOpts.showOnGround || isSelected || Boolean(emerg);
-              if (emerg || isSelected || (s.showPlaneLabels && (!f.onGround || allowGroundLbl))) {
+              if (
+                allowLowZoomTag &&
+                (emerg || isSelected || (s.showPlaneLabels && (!f.onGround || allowGroundLbl)))
+              ) {
                 const det = f.id === selId ? selectedDetailRef.current : detailMetaCacheRef.current.get(f.id);
                 const l1Parts: string[] = [];
                 if (emerg) l1Parts.push(`▲${emerg.shortLabel}`);
                 else if (dbMeta) l1Parts.push(`[${dbMeta.shortLabel}]`);
                 if (plOpts.showFlightNumber) l1Parts.push(f.flightNumber || f.callsign || f.icao24);
-                if (plOpts.showRoute) {
-                  const orig = det?.originIata || f.origin;
-                  const dest = det?.destinationIata || f.destination;
-                  if (orig && dest) l1Parts.push(`${orig}→${dest}`);
-                  else if (orig || dest) l1Parts.push(orig || dest);
+                if (cam.zoom >= 8.8 || isSelected || Boolean(emerg)) {
+                  if (plOpts.showRoute) {
+                    const orig = det?.originIata || f.origin;
+                    const dest = det?.destinationIata || f.destination;
+                    if (orig && dest) l1Parts.push(`${orig}→${dest}`);
+                    else if (orig || dest) l1Parts.push(orig || dest);
+                  }
+                  if (plOpts.showModel && f.aircraftType) l1Parts.push(f.aircraftType);
                 }
-                if (plOpts.showModel && f.aircraftType) l1Parts.push(f.aircraftType);
 
+                const compactMode = cam.zoom < 8.8 && !isSelected && !emerg;
                 const l2Parts: string[] = [];
-                if (plOpts.showRegistration && (det?.registration || f.registration)) l2Parts.push(det?.registration || f.registration);
-                if (plOpts.showModeS) l2Parts.push(f.icao24.toUpperCase());
-                if (plOpts.showAltitude) l2Parts.push(f.onGround ? 'GND' : `FL${Math.round(nextAltFt / 100)}`);
-                if (plOpts.showSpeed) l2Parts.push(`${Math.round(f.groundSpeedKts)}kt`);
-                if (plOpts.showSquawk && f.squawk) l2Parts.push(`SQK ${f.squawk}`);
-                if (plOpts.showHeading) l2Parts.push(`${String(Math.round(nextTrack)).padStart(3, '0')}°`);
-
                 const l3Parts: string[] = [];
-                const destCode = (det?.destinationIata || f.destination || '').toUpperCase();
-                const destCoords = destCode ? apCodeMap.get(destCode) : undefined;
-                const remNm = destCoords ? haversineNm(nextLat, nextLon, destCoords.lat, destCoords.lon) : null;
-                const remMin = remNm !== null && f.groundSpeedKts > 60 ? Math.round((remNm / f.groundSpeedKts) * 60) : null;
 
-                if (plOpts.showDepartureTime && det?.scheduledDep) {
-                  l3Parts.push(`DEP ${new Date(det.scheduledDep * 1000).toISOString().slice(11, 16)}Z`);
-                }
-                if (plOpts.showTakeOffTime && det?.actualDep) {
-                  l3Parts.push(`T/O ${new Date(det.actualDep * 1000).toISOString().slice(11, 16)}Z`);
-                }
-                if (plOpts.showEta) {
-                  const etaSec = det?.estimatedArr ?? (remMin !== null ? Math.floor(nowEpochReal) + remMin * 60 : undefined);
-                  if (etaSec) l3Parts.push(`ETA ${new Date(etaSec * 1000).toISOString().slice(11, 16)}Z`);
-                }
-                if (plOpts.showDistanceToDest && remNm !== null) {
-                  l3Parts.push(`${Math.round(remNm)}NM`);
-                }
-                if (plOpts.showRemainingTime && remMin !== null) {
-                  l3Parts.push(`-${Math.floor(remMin / 60)}h${String(remMin % 60).padStart(2, '0')}m`);
-                }
-                if (plOpts.showLastPositionReport) {
-                  const ageS = Math.max(0, Math.round(nowEpochReal - f.lastContactEpoch));
-                  l3Parts.push(`${ageS}s ago`);
+                if (!compactMode) {
+                  if (plOpts.showRegistration && (det?.registration || f.registration)) l2Parts.push(det?.registration || f.registration);
+                  if (plOpts.showModeS) l2Parts.push(f.icao24.toUpperCase());
+                  if (plOpts.showAltitude) l2Parts.push(f.onGround ? 'GND' : `FL${Math.round(nextAltFt / 100)}`);
+                  if (plOpts.showSpeed) l2Parts.push(`${Math.round(f.groundSpeedKts)}kt`);
+                  if (plOpts.showSquawk && f.squawk) l2Parts.push(`SQK ${f.squawk}`);
+                  if (plOpts.showHeading) l2Parts.push(`${String(Math.round(nextTrack)).padStart(3, '0')}°`);
+
+                  const destCode = (det?.destinationIata || f.destination || '').toUpperCase();
+                  const destCoords = destCode ? apCodeMap.get(destCode) : undefined;
+                  const remNm = destCoords ? haversineNm(nextLat, nextLon, destCoords.lat, destCoords.lon) : null;
+                  const remMin = remNm !== null && f.groundSpeedKts > 60 ? Math.round((remNm / f.groundSpeedKts) * 60) : null;
+
+                  if (plOpts.showDepartureTime && det?.scheduledDep) {
+                    l3Parts.push(`DEP ${new Date(det.scheduledDep * 1000).toISOString().slice(11, 16)}Z`);
+                  }
+                  if (plOpts.showTakeOffTime && det?.actualDep) {
+                    l3Parts.push(`T/O ${new Date(det.actualDep * 1000).toISOString().slice(11, 16)}Z`);
+                  }
+                  if (plOpts.showEta) {
+                    const etaSec = det?.estimatedArr ?? (remMin !== null ? Math.floor(nowEpochReal) + remMin * 60 : undefined);
+                    if (etaSec) l3Parts.push(`ETA ${new Date(etaSec * 1000).toISOString().slice(11, 16)}Z`);
+                  }
+                  if (plOpts.showDistanceToDest && remNm !== null) {
+                    l3Parts.push(`${Math.round(remNm)}NM`);
+                  }
+                  if (plOpts.showRemainingTime && remMin !== null) {
+                    l3Parts.push(`-${Math.floor(remMin / 60)}h${String(remMin % 60).padStart(2, '0')}m`);
+                  }
+                  if (plOpts.showLastPositionReport) {
+                    const ageS = Math.max(0, Math.round(nowEpochReal - f.lastContactEpoch));
+                    l3Parts.push(`${ageS}s ago`);
+                  }
                 }
 
                 const line1 = l1Parts.join(' ') || f.callsign;
@@ -3232,6 +3434,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
                 const line3 = l3Parts.join(' · ');
                 const maxChars = Math.max(line1.length, line2.length, line3.length);
                 const linesCount = 1 + (line2 ? 1 : 0) + (line3 ? 1 : 0);
+                const showLogo = plOpts.showAirlineLogo && (cam.zoom >= 9.5 || isSelected);
 
                 candidateTags.push({
                   id: f.id,
@@ -3246,10 +3449,10 @@ export const RadarMap: React.FC<RadarMapProps> = ({
                   line1,
                   line2,
                   line3,
-                  logoUrl: plOpts.showAirlineLogo ? getFr24OperatorLogoUrl(f.airlineIcao) : '',
+                  logoUrl: showLogo ? getFr24OperatorLogoUrl(f.airlineIcao) : '',
                   kind: emerg ? 'emerg' : isSelected ? 'sel' : dbMeta?.kind === 'LADD' ? 'ladd' : dbMeta?.kind === 'MIL' ? 'mil' : 'std',
                   priority: emerg ? 4 : isSelected ? 3 : f.onGround ? 0 : 1,
-                  estW: Math.max(58, maxChars * 6.4 + (plOpts.showAirlineLogo && f.airlineIcao ? 22 : 12)),
+                  estW: Math.max(58, maxChars * 6.4 + (showLogo && f.airlineIcao ? 22 : 12)),
                   estH: linesCount * 13 + 8,
                 });
               }
@@ -3258,13 +3461,14 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         }
       }
 
-      plane2DInst.count = inst2DCount;
-      plane2DInst.instanceMatrix.needsUpdate = true;
-      cellAttr.needsUpdate = true;
-      fillAttr.needsUpdate = true;
+      plane2DGeo.instanceCount = inst2DCount;
+      instPosAttr.needsUpdate = true;
+      instMetaAttr.needsUpdate = true;
+      instColorAttr.needsUpdate = true;
 
-      ringInst.count = ringCount;
-      ringInst.instanceMatrix.needsUpdate = true;
+      ringGeo.instanceCount = ringCount;
+      ringPosAttr.needsUpdate = true;
+      ringSizeAttr.needsUpdate = true;
       ringColorAttr.needsUpdate = true;
 
       // Live 60Hz connector tip from selected flight's trail end to its moving nose
@@ -3296,20 +3500,26 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
       hitTargetsRef.current = nextHits;
 
-      // 5) 60Hz Direct DOM Transform Updates (ZERO jiggle when panning/zooming!)
+      // 5) 60Hz Direct DOM Transform Updates (dirty-checked to avoid redundant style writes)
       const projectDom = (el: HTMLElement | undefined, lat: number, lon: number, wy: number, offsetStr: string, pxOff = 0, pyOff = 0) => {
         if (!el) return;
         const wx = (lonToMx(lon) - originMx) * MERCATOR_WORLD_M;
         const wz = (latToMy(lat) - originMy) * MERCATOR_WORLD_M;
         _projVec.set(wx, wy, wz).project(camera);
+        const prev = domTransformCache.get(el);
         if (_projVec.z < -1 || _projVec.z > 1) {
-          el.style.opacity = '0';
+          if (prev?.op !== '0') {
+            el.style.opacity = '0';
+            domTransformCache.set(el, {tx: prev?.tx ?? '', op: '0'});
+          }
           return;
         }
         const sx = (_projVec.x * 0.5 + 0.5) * w + pxOff;
         const sy = (-_projVec.y * 0.5 + 0.5) * h + pyOff;
-        el.style.opacity = '1';
-        el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)${offsetStr}`;
+        const tx = `translate3d(${(Math.round(sx * 2) * 0.5).toFixed(1)}px, ${(Math.round(sy * 2) * 0.5).toFixed(1)}px, 0)${offsetStr}`;
+        if (prev?.op !== '1') el.style.opacity = '1';
+        if (prev?.tx !== tx) el.style.transform = tx;
+        if (prev?.op !== '1' || prev?.tx !== tx) domTransformCache.set(el, {tx, op: '1'});
       };
 
       for (const ap of activeApRef.current) {
@@ -3336,7 +3546,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         projectDom(planeDomMapRef.current.get(tag.id), lat, lon, py, '', tag.iconPx * 0.5 + 5, -10);
       }
 
-      // 6) Throttled (~8Hz) React HUD Membership Sync + Strict Non-Overlapping Plane Label Culling
+      // 6) Throttled (~8Hz) React HUD Membership Sync + Zoom-Dependent LOD + Non-Overlapping Plane Label Culling
       if (shouldSyncHud) {
         lastHudSyncMs = nowMs;
         setHudCamera((prev) => {
@@ -3348,12 +3558,13 @@ export const RadarMap: React.FC<RadarMapProps> = ({
             : {zoom: nz, bearing: nb, pitch: np};
         });
 
-        // Strict AABB Non-Overlapping Collision Culling (allowOverlap ALWAYS false)
+        // Strict AABB Non-Overlapping Collision Culling (allowOverlap ALWAYS false) + Zoom LOD caps
         candidateTags.sort((a, b) => b.priority - a.priority);
+        const maxPlaneTags = cam.zoom < 5.5 ? 6 : cam.zoom < 8.8 ? 16 : 28;
         const placedBoxes: Array<[number, number, number, number]> = [];
         const acceptedTags: ProjectedPlaneTag[] = [];
         for (const cand of candidateTags) {
-          if (acceptedTags.length >= 90) break;
+          if (acceptedTags.length >= maxPlaneTags) break;
           const x0 = cand.x - 3;
           const y0 = cand.y - 3;
           const x1 = cand.x + cand.estW + 3;
@@ -3381,8 +3592,15 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
         const nextAps: ProjectedAirportBadge[] = [];
         for (const ap of unifiedAirportsRef.current) {
-          if (ap.tier === 3 && cam.zoom < 7.2) continue;
-          if (ap.tier === 2 && cam.zoom < 5.0) continue;
+          const isSelAp =
+            Boolean(selectedAirportIcaoRef.current) &&
+            (selectedAirportIcaoRef.current === ap.icao ||
+              (Boolean(ap.iata) && selectedAirportIcaoRef.current === ap.iata));
+          if (!isSelAp) {
+            if (cam.zoom < 3.4) continue;
+            if (cam.zoom < 6.0 && ap.tier > 1) continue;
+            if (cam.zoom < 9.5 && ap.tier > 2) continue;
+          }
           const ax = (lonToMx(ap.lon) - originMx) * MERCATOR_WORLD_M;
           const az = (latToMy(ap.lat) - originMy) * MERCATOR_WORLD_M;
           _projVec.set(ax, 2, az).project(camera);
@@ -3390,10 +3608,6 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           const sx = (_projVec.x * 0.5 + 0.5) * w;
           const sy = (-_projVec.y * 0.5 + 0.5) * h;
           if (sx < -60 || sy < -30 || sx > w + 60 || sy > h + 30) continue;
-          const isSelAp =
-            Boolean(selectedAirportIcaoRef.current) &&
-            (selectedAirportIcaoRef.current === ap.icao ||
-              (Boolean(ap.iata) && selectedAirportIcaoRef.current === ap.iata));
           nextAps.push({
             icao: ap.icao,
             iata: ap.iata || ap.icao,
@@ -3409,7 +3623,8 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           });
         }
         nextAps.sort((a, b) => (a.isSelected ? -1 : b.isSelected ? 1 : a.tier - b.tier));
-        const slicedAps = nextAps.slice(0, 42);
+        const maxApBadges = cam.zoom < 3.4 ? 1 : cam.zoom < 6.0 ? 10 : cam.zoom < 9.5 ? 14 : 16;
+        const slicedAps = nextAps.slice(0, maxApBadges);
         activeApRef.current = slicedAps;
         const apSig = slicedAps.map((a) => `${a.icao}:${a.isSelected ? 1 : 0}:${a.catColor}`).join('|');
         if (apSig !== lastApSig || (slicedAps.length > 0 && airportDomMapRef.current.size !== slicedAps.length)) {
@@ -3417,13 +3632,14 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           setAirportBadges(slicedAps);
         }
 
-        // Project Taxiway, Apron, Terminal & Close-Up Gate Labels
+        // Project Taxiway, Apron, Terminal & Close-Up Gate Labels (Zoom >= 13.8 only, max 16)
         const nextSurfLabels: ProjectedSurfaceLabel[] = [];
-        if (cam.zoom >= 12.6) {
+        if (cam.zoom >= 13.8) {
           for (const rec of visibleAirfieldRecs) {
+            if (nextSurfLabels.length >= 16) break;
             for (const lbl of rec.handle.apronLabels) {
-              if (lbl.kind === 'gate' && cam.zoom < 15.8) continue;
-              if (nextSurfLabels.length >= 44) break;
+              if (lbl.kind === 'gate' && cam.zoom < 16.0) continue;
+              if (nextSurfLabels.length >= 16) break;
               const lx = (lonToMx(lbl.lon) - originMx) * MERCATOR_WORLD_M;
               const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
               _projVec.set(lx, is3D && lbl.kind === 'terminal' ? 16 : 1, lz).project(camera);
@@ -3433,18 +3649,16 @@ export const RadarMap: React.FC<RadarMapProps> = ({
               if (sx < 10 || sy < 10 || sx > w - 10 || sy > h - 10) continue;
               nextSurfLabels.push({...lbl, id: `${rec.handle.icao}-${lbl.kind}-${lbl.text}-${nextSurfLabels.length}`, x: sx, y: sy});
             }
-            if (cam.zoom >= 13.0) {
-              for (const lbl of rec.handle.taxiwayLabels) {
-                if (nextSurfLabels.length >= 52) break;
-                const lx = (lonToMx(lbl.lon) - originMx) * MERCATOR_WORLD_M;
-                const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
-                _projVec.set(lx, 1, lz).project(camera);
-                if (_projVec.z < -1 || _projVec.z > 1) continue;
-                const sx = (_projVec.x * 0.5 + 0.5) * w;
-                const sy = (-_projVec.y * 0.5 + 0.5) * h;
-                if (sx < 10 || sy < 10 || sx > w - 10 || sy > h - 10) continue;
-                nextSurfLabels.push({...lbl, id: `${rec.handle.icao}-twy-${lbl.text}-${nextSurfLabels.length}`, x: sx, y: sy});
-              }
+            for (const lbl of rec.handle.taxiwayLabels) {
+              if (nextSurfLabels.length >= 16) break;
+              const lx = (lonToMx(lbl.lon) - originMx) * MERCATOR_WORLD_M;
+              const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
+              _projVec.set(lx, 1, lz).project(camera);
+              if (_projVec.z < -1 || _projVec.z > 1) continue;
+              const sx = (_projVec.x * 0.5 + 0.5) * w;
+              const sy = (-_projVec.y * 0.5 + 0.5) * h;
+              if (sx < 10 || sy < 10 || sx > w - 10 || sy > h - 10) continue;
+              nextSurfLabels.push({...lbl, id: `${rec.handle.icao}-twy-${lbl.text}-${nextSurfLabels.length}`, x: sx, y: sy});
             }
           }
         }
@@ -3455,7 +3669,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           setSurfaceLabels(nextSurfLabels);
         }
 
-        // Project collision-culled TimeZone, FIR, Oceanic Track, Airway, Waypoint & WX HUD labels
+        // Project collision-culled TimeZone, ATC FIR, Oceanic Track, Airway, Waypoint & WX HUD labels
         const rawNav = aviationOverlays.getHudLabels({
           showAtcBoundaries: s.showAtcBoundaries,
           showTimeZones: Boolean(s.showTimeZones),
@@ -3465,11 +3679,12 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           showWaypoints: s.showWaypoints,
           zoom: cam.zoom,
         });
+        const maxNavLabels = cam.zoom < 4.5 ? 10 : 20;
         const nextNav: Array<AviationHudLabel & {x: number; y: number}> = [];
         const occupiedCells = new Set<string>();
         const seenNavIds = new Set<string>();
         for (const lbl of rawNav) {
-          if (nextNav.length >= 64) break;
+          if (nextNav.length >= maxNavLabels) break;
           if (seenNavIds.has(lbl.id)) continue;
           const lx = (lonToMx(lbl.lon) - originMx) * MERCATOR_WORLD_M;
           const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
@@ -3529,7 +3744,11 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       }
       builtAirfields.clear();
       clearGroup(hazardsRoot);
-      clearGroup(trailsRoot);
+      clearGroup(routeDashGroup);
+      bgTrailGeo.dispose();
+      bgTrailMat.dispose();
+      selTrailGeo.dispose();
+      selTrailMat.dispose();
 
       for (const w3 of world3DPool.values()) {
         w3.handle.dispose();
@@ -3540,7 +3759,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       selectedTipMat.dispose();
       precipGeo.dispose();
       precipMat.dispose();
-      unitSpriteGeo.dispose();
+      plane2DGeo.dispose();
       spriteAtlasMat.dispose();
       ringGeo.dispose();
       ringInstMat.dispose();

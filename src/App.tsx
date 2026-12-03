@@ -257,9 +257,12 @@ export default function App() {
 
   const boundsRef = useRef(bounds);
   boundsRef.current = bounds;
+  const latestZoomRef = useRef<number>(REGION_PRESETS[0].zoom);
   const rawFlightsCountRef = useRef(0);
   rawFlightsCountRef.current = rawFlights.length;
   const flightRegistryRef = useRef<Map<string, {flight: LiveFlight; seenAtMs: number}>>(new Map());
+  const selectedIdsRef = useRef<{main: string | null; set: Set<string>}>({main: null, set: new Set()});
+  selectedIdsRef.current = {main: selectedFlightId, set: new Set(selectedFlightIds)};
   const initialLocateAttemptedRef = useRef(false);
   const flightsAbortRef = useRef<AbortController | null>(null);
   const airportsAbortRef = useRef<AbortController | null>(null);
@@ -463,7 +466,11 @@ export default function App() {
   );
 
   const fetchLiveFlights = useCallback(
-    async (targetBounds = boundsRef.current, regionKey = activeRegion.id) => {
+    async (
+      targetBounds = boundsRef.current,
+      regionKey = activeRegion.id,
+      zoom = latestZoomRef.current,
+    ) => {
       if (!navigator.onLine) {
         const cached = await loadFlightSnapshot(regionKey);
         if (cached) {
@@ -481,10 +488,11 @@ export default function App() {
 
       try {
         const qs = new URLSearchParams({
-          lamin: String(targetBounds.lamin),
-          lomin: String(targetBounds.lomin),
-          lamax: String(targetBounds.lamax),
-          lomax: String(targetBounds.lomax),
+          lamin: targetBounds.lamin.toFixed(3),
+          lomin: targetBounds.lomin.toFixed(3),
+          lamax: targetBounds.lamax.toFixed(3),
+          lomax: targetBounds.lomax.toFixed(3),
+          zoom: zoom.toFixed(1),
           region: regionKey,
         });
         const data = await apiFetchJson<FlightsResponse>(`/api/flights?${qs.toString()}`, ac.signal);
@@ -527,9 +535,25 @@ export default function App() {
             }
           }
 
-          // Keep up to 2,600 tracked aircraft, prioritizing Emergency -> Flagged -> Recent/In-Bounds
+          // Keep up to 20,000 viewport-relevant aircraft (Selected -> Emergency -> Flagged -> Viewport Airborne/Ground)
+          const selSnap = selectedIdsRef.current;
+          const padLatMin = targetBounds.lamin - 2.0;
+          const padLatMax = targetBounds.lamax + 2.0;
+          const padLonMin = targetBounds.lomin - 2.5;
+          const padLonMax = targetBounds.lomax + 2.5;
+          const isImportant = (f: LiveFlight) =>
+            f.id === selSnap.main ||
+            selSnap.set.has(f.id) ||
+            f.squawk === '7500' ||
+            f.squawk === '7600' ||
+            f.squawk === '7700' ||
+            f.isLadd ||
+            f.isMilitary ||
+            f.isPia;
+
           const priorityRank = (e: {flight: LiveFlight; seenAtMs: number}) => {
             const f = e.flight;
+            if (f.id === selSnap.main || selSnap.set.has(f.id)) return 5;
             if (f.squawk === '7500' || f.squawk === '7600' || f.squawk === '7700') return 4;
             if (f.isLadd || f.isMilitary || f.isPia) return 3;
             const inB =
@@ -543,13 +567,23 @@ export default function App() {
           };
 
           const mergedList = Array.from(reg.values())
+            .filter((e) => {
+              const f = e.flight;
+              if (isImportant(f)) return true;
+              return (
+                f.lat >= padLatMin &&
+                f.lat <= padLatMax &&
+                f.lon >= padLonMin &&
+                f.lon <= padLonMax
+              );
+            })
             .sort((a, b) => {
               const pa = priorityRank(a);
               const pb = priorityRank(b);
               if (pa !== pb) return pb - pa;
               return b.seenAtMs - a.seenAtMs;
             })
-            .slice(0, 16000)
+            .slice(0, 20000)
             .map((e) => e.flight);
 
           setRawFlights(mergedList);
@@ -684,15 +718,16 @@ export default function App() {
 
   useEffect(() => {
     setFlightsLoading(true);
-    fetchLiveFlights(activeRegion.bounds, activeRegion.id);
+    latestZoomRef.current = activeRegion.zoom;
+    fetchLiveFlights(activeRegion.bounds, activeRegion.id, activeRegion.zoom);
     fetchAirportsInView(activeRegion.bounds, activeRegion.zoom);
     const id = window.setInterval(() => {
       if (fetchingFlightsRef.current) return;
       fetchingFlightsRef.current = true;
-      void fetchLiveFlights(boundsRef.current, activeRegion.id).finally(() => {
+      void fetchLiveFlights(boundsRef.current, activeRegion.id, latestZoomRef.current).finally(() => {
         fetchingFlightsRef.current = false;
       });
-    }, 3000);
+    }, 2500);
     return () => clearInterval(id);
   }, [activeRegion, fetchLiveFlights, fetchAirportsInView]);
 
@@ -1010,11 +1045,13 @@ export default function App() {
   const handleSelectRegion = (regionId: string) => {
     setFollowSelected(false);
     if (regionId === 'local' && localRegion) {
+      latestZoomRef.current = localRegion.zoom;
       setActiveRegion(localRegion);
       setBounds(localRegion.bounds);
       return;
     }
     const preset = REGION_PRESETS.find((r) => r.id === regionId) ?? REGION_PRESETS[0];
+    latestZoomRef.current = preset.zoom;
     setActiveRegion(preset);
     setBounds(preset.bounds);
   };
@@ -1220,15 +1257,16 @@ export default function App() {
           onSelectAirport={(ap) => void handleSelectAirport(ap)}
           onBoundsChange={(newBounds, zoom) => {
             boundsRef.current = newBounds;
+            latestZoomRef.current = zoom;
             if (boundsEmitTimerRef.current !== null) {
               window.clearTimeout(boundsEmitTimerRef.current);
             }
             boundsEmitTimerRef.current = window.setTimeout(() => {
               boundsEmitTimerRef.current = null;
               setBounds(newBounds);
-              void fetchLiveFlights(newBounds, activeRegion.id);
+              void fetchLiveFlights(newBounds, activeRegion.id, zoom);
               void fetchAirportsInView(newBounds, zoom);
-            }, 420);
+            }, 380);
           }}
         />
       </main>
