@@ -1,5 +1,9 @@
 import * as THREE from 'three';
-import {AIRCRAFT_MODELS_MANIFEST, resolveAirlineManifest, type AirlineManifestEntry} from '../data/modelsAndAirlines';
+import {
+  AIRCRAFT_MODELS_MANIFEST,
+  resolveAirlineManifest,
+  type AirlineManifestEntry,
+} from '../data/modelsAndAirlines';
 import {buildFr24AircraftSvg, resolveFr24ModelClass, type Fr24ModelClass} from '../components/aircraftIcons';
 
 interface CompositedTextureEntry {
@@ -12,10 +16,11 @@ interface CompositedTextureEntry {
 const compositedCache = new Map<string, CompositedTextureEntry>();
 let baseFuselageSheet: HTMLCanvasElement | null = null;
 const tailEmblemCache = new Map<string, HTMLCanvasElement>();
+let cachedWingSurfaceTex: THREE.CanvasTexture | null = null;
 
 /**
  * Generates a reusable crisp 512x512 blank white fuselage UV template
- * with cockpit windscreen, passenger cabin windows, cargo/entry doors & panel seams.
+ * with cockpit brow panel, passenger cabin windows, L1/L2/R1/R2 doors, cargo hatches & panel seams.
  */
 function getBaseFuselageUvSheet(): HTMLCanvasElement {
   if (baseFuselageSheet) return baseFuselageSheet;
@@ -24,39 +29,50 @@ function getBaseFuselageUvSheet(): HTMLCanvasElement {
   c.height = 512;
   const ctx = c.getContext('2d')!;
 
-  // Gloss white base paint
   ctx.fillStyle = '#F8FAFC';
   ctx.fillRect(0, 0, 512, 512);
 
-  // Belly metallic shading (lower bands)
-  const bellyGrad = ctx.createLinearGradient(0, 340, 0, 512);
+  // Belly metallic shading (lower bands u=0 / u=1)
+  const bellyGrad = ctx.createLinearGradient(0, 355, 0, 512);
   bellyGrad.addColorStop(0, '#E2E8F0');
   bellyGrad.addColorStop(1, '#CBD5E1');
   ctx.fillStyle = bellyGrad;
-  ctx.fillRect(0, 360, 512, 152);
+  ctx.fillRect(0, 368, 512, 144);
 
-  // Subtle fuselage circumferential panel seams
-  ctx.strokeStyle = 'rgba(100, 116, 139, 0.18)';
+  // Subtle circumferential fuselage panel lines
+  ctx.strokeStyle = 'rgba(100, 116, 139, 0.16)';
   ctx.lineWidth = 1;
-  for (let x = 24; x < 512; x += 36) {
+  for (let x = 24; x < 512; x += 32) {
     ctx.beginPath();
     ctx.moveTo(x, 0);
     ctx.lineTo(x, 512);
     ctx.stroke();
   }
 
+  // Lower cargo hatches + service bay stencils
+  ctx.strokeStyle = 'rgba(71, 85, 105, 0.35)';
+  ctx.lineWidth = 1.4;
+  ctx.strokeRect(118, 376, 46, 26);
+  ctx.strokeRect(334, 376, 46, 26);
+
   // Twin side window rows (symmetric UV wrap around fuselage cylinder)
   const drawWindowBand = (yTop: number) => {
-    // Doors L1/R1, L2/R2, overwing exits
-    ctx.strokeStyle = '#64748B';
-    ctx.lineWidth = 1.6;
-    for (const dx of [72, 198, 290, 418]) {
+    for (const dx of [72, 196, 292, 418]) {
+      ctx.fillStyle = '#F1F5F9';
+      ctx.fillRect(dx, yTop - 6, 14, 30);
+      ctx.strokeStyle = '#64748B';
+      ctx.lineWidth = 1.5;
       ctx.strokeRect(dx, yTop - 6, 14, 30);
+      // Red armed door indicator band
+      ctx.fillStyle = '#EF4444';
+      ctx.fillRect(dx + 3, yTop + 12, 8, 2.5);
     }
     ctx.fillStyle = '#0F172A';
-    for (let x = 96; x <= 406; x += 10) {
-      if (Math.abs(x - 198) < 12 || Math.abs(x - 290) < 12) continue;
-      ctx.fillRect(x, yTop, 5.5, 9);
+    for (let x = 94; x <= 406; x += 9.5) {
+      if (Math.abs(x - 196) < 12 || Math.abs(x - 292) < 12) continue;
+      ctx.beginPath();
+      ctx.roundRect(x, yTop, 5.2, 8.8, 2);
+      ctx.fill();
     }
   };
   drawWindowBand(126);
@@ -68,7 +84,7 @@ function getBaseFuselageUvSheet(): HTMLCanvasElement {
 
 /**
  * Generates a square 128x128 stylized airline tail emblem offscreen canvas
- * with zero external PNG 404s.
+ * tailored to airline tailStyle (`wave`, `stripe`, `eurowhite`, `billboard`, `cheatline`, `fulltail`).
  */
 function getTailEmblemCanvas(airline: AirlineManifestEntry): HTMLCanvasElement {
   const existing = tailEmblemCache.get(airline.icao);
@@ -79,30 +95,51 @@ function getTailEmblemCanvas(airline: AirlineManifestEntry): HTMLCanvasElement {
   c.height = 128;
   const ctx = c.getContext('2d')!;
 
-  const grad = ctx.createLinearGradient(0, 0, 128, 128);
-  grad.addColorStop(0, airline.primaryHex);
-  grad.addColorStop(1, airline.secondaryHex);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 128);
+  if (airline.tailStyle === 'eurowhite') {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, 128, 128);
+    ctx.fillStyle = airline.primaryHex;
+    ctx.beginPath();
+    ctx.arc(64, 64, 42, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    const grad = ctx.createLinearGradient(0, 0, 128, 128);
+    grad.addColorStop(0, airline.primaryHex);
+    grad.addColorStop(1, airline.secondaryHex);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+  }
 
-  // Diagonal swept ribbon motif
   ctx.fillStyle = airline.accentHex;
-  ctx.beginPath();
-  ctx.moveTo(0, 108);
-  ctx.lineTo(128, 22);
-  ctx.lineTo(128, 48);
-  ctx.lineTo(0, 128);
-  ctx.closePath();
-  ctx.fill();
+  if (airline.tailStyle === 'wave') {
+    ctx.beginPath();
+    ctx.moveTo(0, 95);
+    ctx.bezierCurveTo(42, 48, 86, 110, 128, 32);
+    ctx.lineTo(128, 62);
+    ctx.bezierCurveTo(86, 128, 42, 72, 0, 120);
+    ctx.closePath();
+    ctx.fill();
+  } else if (airline.tailStyle === 'stripe') {
+    for (let s = 0; s < 3; s++) {
+      ctx.fillRect(0, 20 + s * 30, 128, 12);
+    }
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(0, 108);
+    ctx.lineTo(128, 22);
+    ctx.lineTo(128, 48);
+    ctx.lineTo(0, 128);
+    ctx.closePath();
+    ctx.fill();
+  }
 
-  // Crisp monogram / badge
-  ctx.fillStyle = '#FFFFFF';
-  ctx.font = '800 32px "Outfit", system-ui, sans-serif';
+  ctx.fillStyle = airline.tailStyle === 'eurowhite' ? '#FFFFFF' : '#FFFFFF';
+  ctx.font = '800 30px "Outfit", system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.shadowColor = 'rgba(0,0,0,0.45)';
   ctx.shadowBlur = 4;
-  ctx.fillText(airline.icao.slice(0, 3), 64, 62);
+  ctx.fillText(airline.icao.slice(0, 3), 64, 64);
 
   if (tailEmblemCache.size > 160) {
     const oldest = tailEmblemCache.keys().next().value;
@@ -113,8 +150,73 @@ function getTailEmblemCanvas(airline: AirlineManifestEntry): HTMLCanvasElement {
 }
 
 /**
+ * Shared procedural PBR-ready Wing Surface Albedo Texture:
+ * - Brushed aluminum leading edge slats
+ * - Coroguard dark grey structural wingbox + "NO STEP" walkway borders
+ * - Flap / aileron panel seams and spoiler hinge lines
+ */
+export function getWingSurfaceTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  if (cachedWingSurfaceTex) return cachedWingSurfaceTex;
+  const W = 512;
+  const H = 512;
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext('2d')!;
+
+  ctx.fillStyle = '#E2E8F0';
+  ctx.fillRect(0, 0, W, H);
+
+  // Coroguard center wing-box panel (mid-chord, inboard 68%)
+  ctx.fillStyle = '#94A3B8';
+  ctx.fillRect(14, Math.round(H * 0.56), Math.round(W * 0.62), Math.round(H * 0.24));
+  ctx.fillRect(14, Math.round(H * 0.14), Math.round(W * 0.62), Math.round(H * 0.18));
+
+  // Red "NO STEP" stencil frame around inboard wingbox
+  ctx.strokeStyle = 'rgba(220, 38, 38, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 5]);
+  ctx.strokeRect(20, Math.round(H * 0.58), Math.round(W * 0.58), Math.round(H * 0.2));
+  ctx.setLineDash([]);
+
+  // Brushed aluminum leading edge anti-ice piccolo slats
+  const slatGrad = ctx.createLinearGradient(0, Math.round(H * 0.45), 0, Math.round(H * 0.56));
+  slatGrad.addColorStop(0, '#CBD5E1');
+  slatGrad.addColorStop(0.5, '#F8FAFC');
+  slatGrad.addColorStop(1, '#CBD5E1');
+  ctx.fillStyle = slatGrad;
+  ctx.fillRect(0, Math.round(H * 0.46), W, Math.round(H * 0.08));
+
+  // Rib & trailing-edge flap panel seams
+  ctx.strokeStyle = 'rgba(51, 65, 85, 0.28)';
+  ctx.lineWidth = 1.4;
+  for (let x = 24; x < W; x += 36) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, H);
+    ctx.stroke();
+  }
+  for (const fy of [0.35, 0.54, 0.84, 0.92]) {
+    ctx.beginPath();
+    ctx.moveTo(0, H * fy);
+    ctx.lineTo(W, H * fy);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, maxAnisotropy);
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  cachedWingSurfaceTex = tex;
+  return tex;
+}
+
+/**
  * Dynamic Canvas UV Compositor:
- * Draws white base UV map, tints cheatline/tail masks by airlines.json colors,
+ * Draws white base UV map, applies airline tailStyle cheatlines/billboard/wave motifs,
  * stamps 128x128 tail emblem into the tail UV box, converts to Three.js CanvasTexture,
  * caches & ref-counts by `${aircraftType}_${airlineCode}`.
  */
@@ -142,23 +244,43 @@ export function acquireCompositedLiveryTexture(
     // 1. Base white UV sheet
     ctx.drawImage(getBaseFuselageUvSheet(), 0, 0);
 
-    // 2. Tint fuselage stripe / belly mask using airline colors
-    ctx.fillStyle = airline.primaryHex;
-    ctx.fillRect(sx * 512, sy * 512, sw * 512, sh * 512 * 0.52);
-    ctx.fillStyle = airline.secondaryHex;
-    ctx.fillRect(sx * 512, (sy + sh * 0.52) * 512, sw * 512, sh * 512 * 0.28);
-    ctx.fillStyle = airline.accentHex;
-    ctx.fillRect(sx * 512, (sy + sh * 0.8) * 512, sw * 512, sh * 512 * 0.14);
+    // 2. Apply tailStyle-driven airline fuselage stripe / belly / billboard livery
+    if (airline.tailStyle === 'billboard') {
+      ctx.fillStyle = airline.primaryHex;
+      ctx.fillRect(0, 74, 512, 265);
+    } else if (airline.tailStyle === 'wave') {
+      ctx.fillStyle = airline.primaryHex;
+      ctx.beginPath();
+      ctx.moveTo(0, 385);
+      ctx.bezierCurveTo(160, 325, 340, 410, 512, 345);
+      ctx.lineTo(512, 512);
+      ctx.lineTo(0, 512);
+      ctx.closePath();
+      ctx.fill();
+    }
 
-    // 3. Billboard airline title along forward upper fuselage
     ctx.fillStyle = airline.primaryHex;
-    ctx.font = '800 26px "Outfit", system-ui, sans-serif';
+    ctx.fillRect(sx * 512, sy * 512, sw * 512, sh * 512 * 0.48);
+    ctx.fillStyle = airline.secondaryHex;
+    ctx.fillRect(sx * 512, (sy + sh * 0.48) * 512, sw * 512, sh * 512 * 0.28);
+    ctx.fillStyle = airline.accentHex;
+    ctx.fillRect(sx * 512, (sy + sh * 0.76) * 512, sw * 512, sh * 512 * 0.14);
+
+    // 3. Billboard airline title along forward upper fuselage (above L & R windows)
+    ctx.fillStyle = airline.tailStyle === 'billboard' ? '#FFFFFF' : airline.primaryHex;
+    ctx.font = '800 25px "Outfit", system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(airline.motifText.slice(0, 14), 86, 100);
-    ctx.fillText(airline.motifText.slice(0, 14), 86, 260);
+    ctx.fillText(airline.motifText.slice(0, 14), 88, 102);
+    ctx.fillText(airline.motifText.slice(0, 14), 88, 262);
 
-    // 4. Stamp square 128x128 tail emblem into UV tail box
+    // 4. Aft fuselage flag/registration stencil
+    ctx.fillStyle = airline.tailStyle === 'billboard' ? '#F8FAFC' : '#334155';
+    ctx.font = '700 12px "JetBrains Mono", monospace';
+    ctx.fillText(airline.icao, 348, 148);
+    ctx.fillText(airline.icao, 348, 308);
+
+    // 5. Stamp square 128x128 tail emblem into UV tail box
     const tailLogo = getTailEmblemCanvas(airline);
     ctx.drawImage(tailLogo, tx * 512, ty * 512, tw * 512, th * 512);
 
@@ -184,7 +306,6 @@ export function acquireCompositedLiveryTexture(
     release: () => {
       captured.refCount = Math.max(0, captured.refCount - 1);
       if (captured.refCount === 0 && compositedCache.size > 96) {
-        // Evict oldest zero-ref textures cleanly
         for (const [k, item] of compositedCache.entries()) {
           if (item.refCount === 0) {
             item.texture.dispose();
@@ -335,7 +456,6 @@ export function get2DAircraftSpriteAtlas(maxAnisotropy: number): {
         ctx.fill();
         ctx.stroke();
       } else {
-        // Airliner swept wing silhouette (scaled subtly for heavy/a380/widebody)
         const wide = cls === 'a380' || cls === 'heavy4' || cls === 'widebody';
         const fusW = cls === 'a380' ? 7.2 : wide ? 6.0 : 4.8;
         const wingSpan = cls === 'a380' ? 45 : wide ? 43 : 39;
@@ -372,7 +492,6 @@ export function get2DAircraftSpriteAtlas(maxAnisotropy: number): {
     tex.needsUpdate = true;
     cachedSpriteAtlas = tex;
 
-    // Rasterize crisp Flightradar24 SVG silhouettes directly into each atlas cell
     let remaining = count;
     SPRITE_ATLAS_CLASSES.forEach((cls, idx) => {
       const svg = buildFr24AircraftSvg(cls, cellSize, '#FFFFFF', '#0F172A');

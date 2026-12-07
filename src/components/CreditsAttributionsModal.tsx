@@ -44,8 +44,41 @@ const ATTRIBUTION_ITEMS = [
   {
     name: 'MapTiler, OpenStreetMap, Overpass & Cesium Ion',
     badge: 'Cartography & Airfields',
-    desc: 'MapTiler Base Light/Dark GPU vector tiles, runway/taxiway/apron surfaces, hold-short markings, and optional 3D terminal/city buildings.',
-    href: 'https://www.maptiler.com/copyright/',
+    desc: 'MapTiler Base Light/Dark GPU vector tiles, runway/taxiway/apron surfaces, hold-short markings, and optional 3D terminal/city buildings. Airport ground equipment is placed using OpenStreetMap data: (c) OpenStreetMap contributors, ODbL.',
+    href: 'https://www.openstreetmap.org/copyright',
+  },
+] as const;
+
+const FLIGHTDECK_MODEL_CREDITS = [
+  {
+    title: 'Detailed Airbus A320 / A320neo exteriors',
+    authors:
+      'Josh Davidson, Jonathan Redpath, merspieler, Matthew Maring, Thorsten Herrmann, Semir Gebran and the credited FlightGear contributors.',
+    source: 'https://github.com/legoboyvdlp/A320-family',
+    license: 'GNU GPL version 2',
+    licenseHref: 'https://www.gnu.org/licenses/old-licenses/gpl-2.0.html',
+  },
+  {
+    title: 'Lightweight A320, A350, A380, B737 and B787 models',
+    authors: 'Copyright (c) 2026 amvlab.',
+    source: 'https://github.com/amvlab/aircraft-models',
+    license: 'Creative Commons Attribution 4.0',
+    licenseHref: 'https://creativecommons.org/licenses/by/4.0/',
+  },
+  {
+    title: 'FlightGear worldwide traffic fleet (FGData)',
+    authors: 'Ian (Yves) Tolosa, Brett Harrison, Innis Cunningham and other FlightGear contributors.',
+    source: 'https://gitlab.com/flightgear/fgdata',
+    license: 'GNU GPL version 2',
+    licenseHref: 'https://www.gnu.org/licenses/old-licenses/gpl-2.0.html',
+  },
+  {
+    title: 'FGAddon aircraft packages',
+    authors:
+      'Emmanuel Baranger and many other FlightGear contributors. CRJ700/900/1000 by Ryan Miller, Henning S. and Daniel Meissner: CC BY 4.0 and GNU GPL version 2 or later.',
+    source: 'https://sourceforge.net/p/flightgear/fgaddon/',
+    license: 'GNU GPL version 2 or 3, per package',
+    licenseHref: 'https://www.gnu.org/licenses/old-licenses/gpl-2.0.html',
   },
 ] as const;
 
@@ -64,7 +97,7 @@ export const CreditsAttributionsModal: React.FC<CreditsAttributionsModalProps> =
       onClick={onClose}
     >
       <Card
-        className="w-[min(640px,100%)] max-h-[86dvh] bg-card border border-border rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+        className="w-[min(680px,100%)] max-h-[86dvh] bg-card border border-border rounded-2xl shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <CardHeader className="px-4 py-3 border-b border-border flex flex-row items-center justify-between gap-2 space-y-0">
@@ -73,7 +106,7 @@ export const CreditsAttributionsModal: React.FC<CreditsAttributionsModalProps> =
             <div className="min-w-0">
               <CardTitle className="text-sm font-semibold">Credits &amp; Data Attributions</CardTitle>
               <CardDescription className="text-xs">
-                Open aviation data sources, 3D model inspirations, and trademark notices
+                FlightDeck 3D aircraft credits, OpenStreetMap ground equipment, and aviation data sources
               </CardDescription>
             </div>
           </div>
@@ -113,6 +146,87 @@ export const CreditsAttributionsModal: React.FC<CreditsAttributionsModalProps> =
                 </a>
               </div>
             ))}
+          </div>
+
+          <Separator />
+
+          <div className="rounded-xl border border-border bg-background/70 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-foreground">
+                FlightDeck aircraft model credits
+              </span>
+              <Badge variant="secondary" className="text-[10px] font-mono">
+                Updated 3 December 2026
+              </Badge>
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              A large part of FlightDeck&apos;s 3D aircraft is FlightDeck&apos;s own work. Some models
+              come from open-source projects, credited below with their sources and licences.
+            </p>
+            <div className="space-y-2">
+              {FLIGHTDECK_MODEL_CREDITS.map((m) => (
+                <div key={m.title} className="rounded-lg border border-border/70 bg-card/60 p-2.5 space-y-1">
+                  <div className="text-[11.5px] font-semibold text-foreground">{m.title}</div>
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">{m.authors}</p>
+                  <div className="flex flex-wrap items-center gap-3 text-[10.5px]">
+                    <a
+                      href={m.source}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-primary hover:underline"
+                    >
+                      Source
+                      <ExternalLink className="w-2.5 h-2.5" />
+                    </a>
+                    <a
+                      href={m.licenseHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline"
+                    >
+                      License: {m.license}
+                    </a>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="text-[11px] text-muted-foreground leading-relaxed space-y-1 pt-1">
+              <p>
+                <strong className="text-foreground">Airliners:</strong> Southwest 737-800 and 737-700
+                (YV3399), 737 MAX 7/8/9/10 (REXO-77), A321neo (LemiCandy), Embraer
+                E170/E175/E190/E195 (YV3399 and others), 777 (franck-vmd), 787-8/9/10 (IskenderWang
+                and others), A350-900 (im_frustrated45 and others), A330-200/300 (Josh Davidson, J
+                Maverick 16 and others), A380 (Muraleedharan and others), A220/CSeries (ACJZA and
+                others), A300-600ST Beluga (Pierre Duval), 767-400ER (FGMEMBERS).
+              </p>
+              <p>
+                <strong className="text-foreground">Business, utility and military aircraft:</strong>{' '}
+                King Air 350, Gulfstream G550, Citation X, Beech V35, Cirrus SR22T, A400M, C-17
+                (Adam Fothergill, Dave Austin), C-130, AH-64 Apache, C-32A/B, T-45, Metro (FGAddon
+                and FGMEMBERS). <strong className="text-foreground">Helicopters:</strong> Bell 407,
+                AS350, EC145 (FGUK), AW139, Bell 212, MD 500E (FGUK).
+              </p>
+              <p>
+                Boeing VC-25A and 747-8: derived from the FGData 747 by Ian (Yves) Tolosa. Cessna
+                182RG: derived from the FGAddon c182s. Both GNU GPL version 2.
+              </p>
+              <p>
+                These models come with no warranty, as their licences state. For the source of the
+                GPL models as used in FlightDeck, email jad@tryflightdeck.com.
+              </p>
+              <p>
+                Airport ground equipment is placed using OpenStreetMap data: (c) OpenStreetMap
+                contributors, ODbL,{' '}
+                <a
+                  href="https://www.openstreetmap.org/copyright"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary hover:underline"
+                >
+                  https://www.openstreetmap.org/copyright
+                </a>
+              </p>
+            </div>
           </div>
 
           <Separator />

@@ -240,7 +240,9 @@ export interface AirfieldPolygonFeature {
   id: string;
   ref?: string;
   name?: string;
+  buildingKind?: 'terminal' | 'concourse' | 'hangar';
   coords: Array<[number, number]>;
+  holes?: Array<Array<[number, number]>>;
   center: [number, number];
 }
 
@@ -561,6 +563,9 @@ export interface WeatherWindPoint {
   upperSpeedKts: number; // ~250 hPa (FL340)
   upperDirDeg: number;
   cloudCoverPct: number;
+  cloudLowPct?: number;
+  cloudMidPct?: number;
+  cloudHighPct?: number;
   precipMm: number;
   visibilityM: number;
   weatherCode: number;
@@ -676,6 +681,6 @@ export interface RadarSettings {
   apiBaseUrl?: string;
 }
 
-export type AppView = 'radar' | 'history' | 'taxi' | 'planner';
-export type CockpitCameraPreset = 'captain' | 'hud' | 'overhead' | 'pedestal';
+export type AppView = 'radar' | 'history' | 'taxi' | 'planner' | 'cockpit';
+export type CockpitCameraPreset = 'captain' | 'hud' | 'overhead' | 'pedestal' | 'wing' | 'chase';
 

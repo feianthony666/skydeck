@@ -2,12 +2,17 @@ import * as THREE from 'three';
 import type {AircraftGeometrySpec, AirlineLivery} from '../data/aviationCatalog';
 import type {SpecialLiverySpec} from '../types/aviation';
 import {
+  createChevronNozzleGeometry,
+  createCockpitWindshieldGeometry,
   createLoftedFinGeometry,
   createLoftedFuselageGeometry,
   createLoftedWingGeometry,
   createMultiBladeFanGeometry,
   createSculptedNacelleGeometry,
+  createSculptedPylonGeometry,
+  createWingToBodyFairingGeometry,
 } from './airframeGeometry';
+import {getWingSurfaceTexture} from './liveryCompositor';
 import {
   acquireSvgFuselageSkinTexture,
   acquireSvgTailSkinTexture,
@@ -54,8 +59,12 @@ export function buildProceduralAircraft(
   const subtype = spec.subtype ?? (spec.tTail ? 'tTail' : spec.category === 'widebody' ? 'b777' : 'a320');
   const isFighter = subtype === 'fighter';
   const isTurboprop = subtype === 'turboprop';
+  const isLightProp = subtype === 'lightprop' || subtype === 'vtailprop';
+  const isVTail = subtype === 'vtailprop';
+  const isHeli = subtype === 'heli' || subtype === 'ah64';
   const isMilCargo = subtype === 'milcargo';
-  const isHighWing = isTurboprop || isMilCargo;
+  const isBeluga = subtype === 'beluga';
+  const isHighWing = isTurboprop || isMilCargo || spec.code === 'C182' || spec.code === 'C172';
   const isRearEngines = subtype === 'tTail' || subtype === 'bizjet';
 
   const baseFuselageColor = airnavYellow
@@ -90,11 +99,13 @@ export function buildProceduralAircraft(
     metalness: 0.2,
     clearcoat: 0.9,
   });
+  const wingTex = airnavYellow || isFighter || isMilCargo ? null : getWingSurfaceTexture(maxAnisotropy);
   const wingMat = new THREE.MeshPhysicalMaterial({
-    color: airnavYellow ? '#FACC15' : isFighter ? '#475569' : isMilCargo ? '#64748B' : '#E2E8F0',
-    roughness: airnavYellow ? 0.24 : 0.38,
+    map: wingTex,
+    color: airnavYellow ? '#FACC15' : isFighter ? '#475569' : isMilCargo ? '#64748B' : '#FFFFFF',
+    roughness: airnavYellow ? 0.24 : 0.36,
     metalness: airnavYellow ? 0.22 : 0.28,
-    clearcoat: airnavYellow ? 0.86 : 0.2,
+    clearcoat: airnavYellow ? 0.86 : 0.28,
   });
   const tailMat = new THREE.MeshPhysicalMaterial({
     color: baseTailColor,
@@ -125,10 +136,11 @@ export function buildProceduralAircraft(
     metalness: 0.04,
   });
   const cockpitGlassMat = new THREE.MeshPhysicalMaterial({
-    color: subtype === 'a350' ? '#020617' : '#0F172A',
-    roughness: 0.06,
-    metalness: 0.25,
+    color: subtype === 'a350' || subtype === 'b787' ? '#020617' : '#0B1324',
+    roughness: 0.05,
+    metalness: 0.32,
     clearcoat: 1.0,
+    side: THREE.DoubleSide,
   });
   disposables.push(
     fuselageMat,
@@ -142,12 +154,13 @@ export function buildProceduralAircraft(
     cockpitGlassMat,
   );
 
-  // 1. Continuous Multi-Station Lofted Fuselage (B747 hump & A380 crown sculpted seamlessly!)
+  // 1. Continuous Multi-Station Lofted Fuselage (B747 hump, A380 crown, flattened widebody belly)
   const fusGeo = createLoftedFuselageGeometry({
     radius: r,
     totalLen: len,
     subtype,
     isFighter,
+    isHeli,
     radialSegments: 36,
     lengthStations: 38,
   });
@@ -157,19 +170,36 @@ export function buildProceduralAircraft(
   group.add(fuselageMesh);
   disposables.push(fusGeo);
 
-  // Wing-to-Body Karman Belly Fairing
+  // Sculpted Karman Wing-to-Body Fairing + Dorsal Ka-Band SATCOM Radome & VHF Blades
   if (!isFighter) {
-    const fairingGeo = new THREE.CapsuleGeometry(r * 0.82, len * 0.26, 6, 14);
-    fairingGeo.rotateX(Math.PI / 2);
-    fairingGeo.scale(1.15, 0.55, 1.0);
+    const fairingGeo = createWingToBodyFairingGeometry(r, len);
     const fairing = new THREE.Mesh(fairingGeo, noseMat);
-    fairing.position.set(0, -r * 0.48, 0.05);
     fairing.castShadow = true;
     group.add(fairing);
     disposables.push(fairingGeo);
+
+    if (!isTurboprop) {
+      const satGeo = new THREE.CapsuleGeometry(r * 0.20, len * 0.085, 5, 10);
+      satGeo.rotateX(Math.PI / 2);
+      satGeo.scale(0.85, 0.44, 1.0);
+      const sat = new THREE.Mesh(satGeo, noseMat);
+      sat.position.set(0, r * (subtype === 'a380' ? 1.32 : 0.98), -len * 0.05);
+      group.add(sat);
+      disposables.push(satGeo);
+
+      const vhfGeo = new THREE.BoxGeometry(0.018, 0.14 * spec.lengthScale, 0.20 * spec.lengthScale);
+      const vhfTop = new THREE.Mesh(vhfGeo, noseMat);
+      vhfTop.position.set(0, r * (subtype === 'a380' ? 1.36 : 1.02), -len * 0.23);
+      vhfTop.rotation.x = -0.32;
+      const vhfBelly = new THREE.Mesh(vhfGeo, noseMat);
+      vhfBelly.position.set(0, -r * 0.96, len * 0.14);
+      vhfBelly.rotation.x = 0.28;
+      group.add(vhfTop, vhfBelly);
+      disposables.push(vhfGeo);
+    }
   }
 
-  // Cockpit Windshield Band / Bubble Canopy / A350 Raccoon Mask
+  // Multi-Pane Optical Cockpit Windshield / Canopy
   if (isFighter) {
     const canopyGeo = new THREE.CapsuleGeometry(r * 0.58, len * 0.18, 10, 14);
     canopyGeo.rotateX(Math.PI / 2);
@@ -178,24 +208,13 @@ export function buildProceduralAircraft(
     group.add(canopy);
     disposables.push(canopyGeo);
   } else {
-    const windGeo = new THREE.CylinderGeometry(
-      r * 0.65,
-      r * 0.90,
-      len * 0.062,
-      24,
-      1,
-      false,
-      -Math.PI * (subtype === 'a350' ? 0.44 : 0.36),
-      Math.PI * (subtype === 'a350' ? 0.88 : 0.72),
-    );
-    windGeo.rotateX(-Math.PI / 2);
+    const windGeo = createCockpitWindshieldGeometry(r, len, subtype);
     const windMesh = new THREE.Mesh(windGeo, cockpitGlassMat);
-    windMesh.position.set(0, r * 0.34, -len * 0.40);
     group.add(windMesh);
     disposables.push(windGeo);
   }
 
-  // 2. Cambered NACA Airfoil Swept Wings + Blended Sharklets / Raked Wingtips + Flap-Track Canoes
+  // 2. Cambered NACA Airfoil Swept Wings + Sharklets / Split-Scimitar / Raked Wingtips + Flap Canoes
   const wingY = isHighWing ? r * 0.72 : -r * 0.28;
   const wingGeo = createLoftedWingGeometry({
     halfSpan: span * 0.5,
@@ -207,6 +226,7 @@ export function buildProceduralAircraft(
     tipThick: isFighter ? 0.025 : 0.032 * spec.lengthScale,
     winglets: spec.winglets && !isFighter,
     rakedTip: subtype === 'b787' || subtype === 'b777',
+    splitScimitar: subtype === 'b737',
     flapTrackFairings: isFighter || isTurboprop ? 0 : 3,
   });
 
@@ -222,8 +242,8 @@ export function buildProceduralAircraft(
   group.add(leftWing);
   disposables.push(wingGeo);
 
-  // 3. Sculpted Swept Vertical Stabilizer(s) + Textured Fin Decal Panels
-  const finHeight = (isFighter ? 0.88 : isMilCargo ? 1.54 : 1.34) * spec.lengthScale;
+  // 3. Sculpted Swept Vertical Stabilizer(s) + Textured Fin Decal Panels (omitted for V35 V-tail)
+  const finHeight = (isFighter ? 0.88 : isMilCargo ? 1.54 : isHeli ? 0.68 : 1.34) * spec.lengthScale;
   const vTailGeo = createLoftedFinGeometry(
     1.12 * spec.lengthScale,
     0.46 * spec.lengthScale,
@@ -232,39 +252,41 @@ export function buildProceduralAircraft(
     0.055 * spec.lengthScale,
   );
 
-  if (isFighter) {
-    const vtL = new THREE.Mesh(vTailGeo, tailMat);
-    vtL.position.set(-r * 0.45, r * 0.45, len * 0.22);
-    vtL.rotation.z = 0.28;
-    const vtR = new THREE.Mesh(vTailGeo, tailMat);
-    vtR.position.set(r * 0.45, r * 0.45, len * 0.22);
-    vtR.rotation.z = -0.28;
-    group.add(vtL, vtR);
-  } else {
-    const vTail = new THREE.Mesh(vTailGeo, tailMat);
-    vTail.position.set(0, r * 0.54, len * 0.25);
-    vTail.castShadow = true;
-    group.add(vTail);
+  if (!isVTail) {
+    if (isFighter) {
+      const vtL = new THREE.Mesh(vTailGeo, tailMat);
+      vtL.position.set(-r * 0.45, r * 0.45, len * 0.22);
+      vtL.rotation.z = 0.28;
+      const vtR = new THREE.Mesh(vTailGeo, tailMat);
+      vtR.position.set(r * 0.45, r * 0.45, len * 0.22);
+      vtR.rotation.z = -0.28;
+      group.add(vtL, vtR);
+    } else {
+      const vTail = new THREE.Mesh(vTailGeo, tailMat);
+      vTail.position.set(0, r * 0.54, len * 0.25);
+      vTail.castShadow = true;
+      group.add(vTail);
 
-    const finDecalGeo = new THREE.PlaneGeometry(0.74 * spec.lengthScale, finHeight * 0.62);
-    const decalR = new THREE.Mesh(finDecalGeo, tailDecalMat);
-    decalR.position.set(0.058 * spec.lengthScale, r * 0.54 + finHeight * 0.52, len * 0.25 + 0.88 * spec.lengthScale);
-    decalR.rotation.y = Math.PI / 2;
-    const decalL = new THREE.Mesh(finDecalGeo, tailDecalMat);
-    decalL.position.set(-0.058 * spec.lengthScale, r * 0.54 + finHeight * 0.52, len * 0.25 + 0.88 * spec.lengthScale);
-    decalL.rotation.y = -Math.PI / 2;
-    group.add(decalR, decalL);
-    disposables.push(finDecalGeo);
+      const finDecalGeo = new THREE.PlaneGeometry(0.74 * spec.lengthScale, finHeight * 0.62);
+      const decalR = new THREE.Mesh(finDecalGeo, tailDecalMat);
+      decalR.position.set(0.058 * spec.lengthScale, r * 0.54 + finHeight * 0.52, len * 0.25 + 0.88 * spec.lengthScale);
+      decalR.rotation.y = Math.PI / 2;
+      const decalL = new THREE.Mesh(finDecalGeo, tailDecalMat);
+      decalL.position.set(-0.058 * spec.lengthScale, r * 0.54 + finHeight * 0.52, len * 0.25 + 0.88 * spec.lengthScale);
+      decalL.rotation.y = -Math.PI / 2;
+      group.add(decalR, decalL);
+      disposables.push(finDecalGeo);
+    }
   }
   disposables.push(vTailGeo);
 
-  // 4. Cambered Horizontal Stabilizers
+  // 4. Cambered Horizontal Stabilizers (plus Beech V35 33-deg butterfly V-tail & Beluga tail endplates)
   const hGeo = createLoftedWingGeometry({
-    halfSpan: span * 0.21,
+    halfSpan: span * (isVTail ? 0.24 : 0.21),
     rootChord: 0.58 * spec.lengthScale,
     tipChord: 0.22 * spec.lengthScale,
     sweepZ: 0.44 * spec.lengthScale,
-    dihedralY: 0.04 * spec.wingspanScale,
+    dihedralY: isVTail ? span * 0.14 : 0.04 * spec.wingspanScale,
     rootThick: 0.042 * spec.lengthScale,
     tipThick: 0.018 * spec.lengthScale,
     winglets: false,
@@ -282,19 +304,46 @@ export function buildProceduralAircraft(
   group.add(hL);
   disposables.push(hGeo);
 
-  // 5. Sculpted Engines (Curved Lip Nacelles + Pylons + Multi-Blade Titanium Fans)
+  if (isBeluga) {
+    const endGeo = new THREE.BoxGeometry(0.05, 0.72, 0.76);
+    const endL = new THREE.Mesh(endGeo, tailMat);
+    endL.position.set(-span * 0.22, hY, hZ + 0.42);
+    const endR = new THREE.Mesh(endGeo, tailMat);
+    endR.position.set(span * 0.22, hY, hZ + 0.42);
+    group.add(endL, endR);
+    disposables.push(endGeo);
+  }
+
+  // 5. Sculpted Engines (Curved Lip Nacelles + Swept Pylons + Acoustic Chevrons + Titanium Fans + Props + Heli Rotors)
   const fanBlades: THREE.Mesh[] = [];
-  const engOffsets = isFighter
-    ? [
-        {x: r * 0.44, y: 0, z: len * 0.36},
-        {x: -r * 0.44, y: 0, z: len * 0.36},
-      ]
-    : isRearEngines
-      ? [
-          {x: r * 1.15, y: r * 0.22, z: len * 0.25},
-          {x: -r * 1.15, y: r * 0.22, z: len * 0.25},
-        ]
-      : spec.engines === 4
+  if (isHeli) {
+    const rotorBladeGeo = new THREE.BoxGeometry(span * 1.18, 0.035, 0.18);
+    const mainRotor = new THREE.Mesh(rotorBladeGeo, intakeDarkMat);
+    mainRotor.position.set(0, r * 1.35, -0.1);
+    mainRotor.castShadow = true;
+    const crossBlade = new THREE.Mesh(rotorBladeGeo, intakeDarkMat);
+    crossBlade.rotation.y = Math.PI / 2;
+    mainRotor.add(crossBlade);
+    group.add(mainRotor);
+    disposables.push(rotorBladeGeo);
+    fanBlades.push(mainRotor);
+  }
+
+  const engOffsets = isHeli
+    ? []
+    : isLightProp
+      ? [{x: 0, y: 0, z: -len * 0.44}]
+      : isFighter
+        ? [
+            {x: r * 0.44, y: 0, z: len * 0.36},
+            {x: -r * 0.44, y: 0, z: len * 0.36},
+          ]
+        : isRearEngines
+          ? [
+              {x: r * 1.15, y: r * 0.22, z: len * 0.25},
+              {x: -r * 1.15, y: r * 0.22, z: len * 0.25},
+            ]
+          : spec.engines === 4
         ? [
             {x: span * 0.19, y: wingY - r * 0.36, z: -0.24},
             {x: -span * 0.19, y: wingY - r * 0.36, z: -0.24},
@@ -316,9 +365,8 @@ export function buildProceduralAircraft(
   const fanGeo = createMultiBladeFanGeometry(cowlR * 0.76, 14);
   const spinnerGeo = new THREE.ConeGeometry(cowlR * 0.24, 0.22, 14);
   spinnerGeo.rotateX(-Math.PI / 2);
-  const pylonGeo = new THREE.BoxGeometry(0.06, 0.28, 0.62);
-  const chevronGeo = new THREE.CylinderGeometry(cowlR * 0.82, cowlR * 0.7, 0.16, 10, 1, true);
-  chevronGeo.rotateX(Math.PI / 2);
+  const pylonGeo = createSculptedPylonGeometry(0.72 * spec.lengthScale, 0.32 * spec.lengthScale, 0.055);
+  const chevronGeo = createChevronNozzleGeometry(cowlR, 0.16 * spec.lengthScale, 14);
   const propBladeGeo = new THREE.BoxGeometry(0.055, cowlR * 2.9, 0.02);
   disposables.push(nacelleGeo, intakeGeo, coreGeo, fanGeo, spinnerGeo, pylonGeo, chevronGeo, propBladeGeo);
 
@@ -335,15 +383,15 @@ export function buildProceduralAircraft(
     spinner.position.z = -cowlLen * 0.44;
     engGroup.add(cowl, intake, core, fan, spinner);
 
-    if (subtype === 'b787') {
+    if (subtype === 'b787' || subtype === 'b747' || subtype === 'b748' || subtype === 'a350') {
       const chev = new THREE.Mesh(chevronGeo, intakeDarkMat);
-      chev.position.z = cowlLen * 0.48;
+      chev.position.z = cowlLen * 0.46;
       engGroup.add(chev);
     }
 
-    if (isTurboprop) {
+    if (isTurboprop || isLightProp) {
       const propGroup = new THREE.Mesh(propBladeGeo, intakeDarkMat);
-      propGroup.position.z = -cowlLen * 0.52;
+      propGroup.position.z = isLightProp ? -0.05 : -cowlLen * 0.52;
       const blade2 = new THREE.Mesh(propBladeGeo, intakeDarkMat);
       blade2.rotation.z = Math.PI / 3;
       const blade3 = new THREE.Mesh(propBladeGeo, intakeDarkMat);
@@ -351,9 +399,16 @@ export function buildProceduralAircraft(
       propGroup.add(blade2, blade3);
       engGroup.add(propGroup);
       fanBlades.push(propGroup);
+      if (isLightProp) {
+        cowl.visible = false;
+        intake.visible = false;
+        core.visible = false;
+        fan.visible = false;
+        spinner.position.z = -0.08;
+      }
     } else if (!isFighter && !isRearEngines) {
       const pylon = new THREE.Mesh(pylonGeo, wingMat);
-      pylon.position.set(0, cowlR * 0.65, 0.08);
+      pylon.position.set(0, cowlR * 0.65, 0.12);
       engGroup.add(pylon);
     }
 
@@ -361,7 +416,7 @@ export function buildProceduralAircraft(
     group.add(engGroup);
   }
 
-  // 6. Retractable Landing Gear
+  // 6. Retractable Landing Gear + Nose Taxi LED Lamp
   const gearGroup = new THREE.Group();
   const gearDrop = isFighter ? 0.3 : 0.42;
   const tireR = spec.category === 'widebody' ? 0.12 : 0.10;
@@ -369,7 +424,9 @@ export function buildProceduralAircraft(
   const tireGeo = new THREE.CylinderGeometry(tireR, tireR, 0.085, 16);
   tireGeo.rotateZ(Math.PI / 2);
   const bogieBeamGeo = new THREE.BoxGeometry(0.05, 0.05, 0.32);
-  disposables.push(strutGeo, tireGeo, bogieBeamGeo);
+  const taxiLampGeo = new THREE.SphereGeometry(0.038, 8, 8);
+  const taxiLampMat = new THREE.MeshBasicMaterial({color: '#FEF9C3'});
+  disposables.push(strutGeo, tireGeo, bogieBeamGeo, taxiLampGeo, taxiLampMat);
 
   const wheelCenterY = -r - gearDrop + 0.04;
   const groundContactOffsetY = wheelCenterY - tireR;
@@ -384,6 +441,12 @@ export function buildProceduralAircraft(
     const strut = new THREE.Mesh(strutGeo, metalMat);
     strut.position.set(gp.x, -r - gearDrop * 0.45, gp.z);
     gearGroup.add(strut);
+
+    if (gp.isNose) {
+      const taxiLamp = new THREE.Mesh(taxiLampGeo, taxiLampMat);
+      taxiLamp.position.set(0, -r - gearDrop * 0.38, gp.z - 0.055);
+      gearGroup.add(taxiLamp);
+    }
 
     if (isQuadBogie && !gp.isNose) {
       const beam = new THREE.Mesh(bogieBeamGeo, metalMat);

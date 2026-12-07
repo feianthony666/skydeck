@@ -1,6 +1,7 @@
 import {openDB, type DBSchema, type IDBPDatabase} from 'idb';
 import * as THREE from 'three';
 import {AIRPORT_CATALOG} from '../data/aviationCatalog';
+import {getPackedAirfieldSync, loadAirfieldsPack} from '../services/airfieldsPackClient';
 import {apiFetchJson} from '../services/directAviationClient';
 import type {
   AirfieldSurfaceData,
@@ -17,6 +18,8 @@ import {
   lonToMx,
   MERCATOR_WORLD_M,
   mercatorScaleAtLat,
+  mxToLon,
+  myToLat,
 } from './gpuTileLayer';
 
 interface AirfieldCacheDb extends DBSchema {
@@ -336,6 +339,87 @@ function appendSmoothTaxiRibbonXZ(
   }
 }
 
+function polyArcLengthsXZ(pts: Array<[number, number]>): number[] {
+  const cum: number[] = [0];
+  let acc = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    acc += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+    cum.push(acc);
+  }
+  return cum;
+}
+
+function samplePolylineXZ(
+  pts: Array<[number, number]>,
+  cum: number[],
+  dist: number,
+): {x: number; z: number; ux: number; uz: number} {
+  const total = cum[cum.length - 1] || 0;
+  if (pts.length < 2 || total < 1e-4) {
+    return {x: pts[0]?.[0] ?? 0, z: pts[0]?.[1] ?? 0, ux: 0, uz: -1};
+  }
+  const d = Math.max(0, Math.min(total, dist));
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d0 = cum[i];
+    const d1 = cum[i + 1];
+    if (d <= d1 || i === pts.length - 2) {
+      const segLen = Math.max(1e-4, d1 - d0);
+      const t = Math.max(0, Math.min(1, (d - d0) / segLen));
+      const dx = pts[i + 1][0] - pts[i][0];
+      const dz = pts[i + 1][1] - pts[i][1];
+      return {
+        x: pts[i][0] + dx * t,
+        z: pts[i][1] + dz * t,
+        ux: dx / segLen,
+        uz: dz / segLen,
+      };
+    }
+  }
+  return {x: pts[0][0], z: pts[0][1], ux: 0, uz: -1};
+}
+
+function buildShapeFromLatLon(
+  outer: Array<[number, number]>,
+  holes: Array<Array<[number, number]>> | undefined,
+  anchorMx: number,
+  anchorMy: number,
+): {shape: THREE.Shape; outerXZ: Array<[number, number]>; areaAbs: number} | null {
+  if (outer.length < 3) return null;
+  const shape = new THREE.Shape();
+  const outerXZ: Array<[number, number]> = [];
+  outer.forEach(([lat, lon], idx) => {
+    const [x, z] = latLonToLocalXZ(lat, lon, anchorMx, anchorMy);
+    outerXZ.push([x, z]);
+    if (idx === 0) shape.moveTo(x, -z);
+    else shape.lineTo(x, -z);
+  });
+  shape.closePath();
+
+  let signedArea = 0;
+  for (let i = 0; i < outerXZ.length; i++) {
+    const a = outerXZ[i];
+    const b = outerXZ[(i + 1) % outerXZ.length];
+    signedArea += a[0] * b[1] - b[0] * a[1];
+  }
+  const areaAbs = Math.abs(signedArea) * 0.5;
+  if (areaAbs < 1.0) return null;
+
+  if (holes && holes.length > 0) {
+    for (const hole of holes) {
+      if (hole.length < 3) continue;
+      const path = new THREE.Path();
+      hole.forEach(([lat, lon], idx) => {
+        const [x, z] = latLonToLocalXZ(lat, lon, anchorMx, anchorMy);
+        if (idx === 0) path.moveTo(x, -z);
+        else path.lineTo(x, -z);
+      });
+      path.closePath();
+      shape.holes.push(path);
+    }
+  }
+  return {shape, outerXZ, areaAbs};
+}
+
 function appendRectXZ(
   cx: number,
   cz: number,
@@ -392,6 +476,13 @@ export interface AirfieldHudLabel {
   kind: 'taxiway' | 'apron' | 'terminal' | 'gate';
 }
 
+export interface RunwayEndMarkerInfo {
+  lat: number;
+  lon: number;
+  ident: string;
+  headingDeg: number;
+}
+
 export interface GpuAirfieldGroupHandle {
   icao: string;
   anchorMx: number;
@@ -402,8 +493,11 @@ export interface GpuAirfieldGroupHandle {
   lightMat: THREE.ShaderMaterial | null;
   taxiwayLabels: AirfieldHudLabel[];
   apronLabels: AirfieldHudLabel[];
+  runwayEndMarkers: RunwayEndMarkerInfo[];
   set3DMode: (is3D: boolean) => void;
   setZoom: (zoom: number) => void;
+  setWind: (dirDeg: number | null, speedKts: number) => void;
+  tickAnimation: (timeSec: number) => void;
   source: 'osm-overpass' | 'catalog';
   dispose: () => void;
 }
@@ -551,23 +645,25 @@ export function buildGpuAirfieldGroup(
     lPhase.push(phase);
   };
 
-  // HUD labels extracted once during airfield build
+  // HUD labels & runway end markers extracted once during airfield build
   const taxiwayLabels: AirfieldHudLabel[] = [];
   const apronLabels: AirfieldHudLabel[] = [];
+  const runwayEndMarkers: RunwayEndMarkerInfo[] = [];
+  const terminalContours: Array<{centerXZ: [number, number]; outerXZ: Array<[number, number]>; isHangar: boolean}> = [];
 
-  // 1. Aprons + Apron Labels
+  // 1. Aprons + Apron Labels (preserve holes from labeledAprons if available)
+  const apronHoleMap = new Map<string, Array<Array<[number, number]>>>();
+  for (const ap of surface.labeledAprons ?? []) {
+    if (ap.holes?.length && ap.coords.length >= 3) {
+      apronHoleMap.set(`${ap.coords[0][0].toFixed(5)},${ap.coords[0][1].toFixed(5)}`, ap.holes);
+    }
+  }
   for (const poly of surface.aprons) {
     if (poly.length < 3) continue;
-    const shape = new THREE.Shape();
-    const xzPts: Array<[number, number]> = [];
-    poly.forEach(([lat, lon], idx) => {
-      const [x, z] = latLonToLocalXZ(lat, lon, anchorMx, anchorMy);
-      xzPts.push([x, z]);
-      if (idx === 0) shape.moveTo(x, -z);
-      else shape.lineTo(x, -z);
-    });
-    shape.closePath();
-    const sGeo = new THREE.ShapeGeometry(shape);
+    const holes = apronHoleMap.get(`${poly[0][0].toFixed(5)},${poly[0][1].toFixed(5)}`);
+    const built = buildShapeFromLatLon(poly, holes, anchorMx, anchorMy);
+    if (!built) continue;
+    const sGeo = new THREE.ShapeGeometry(built.shape);
     sGeo.rotateX(-Math.PI / 2);
     const nonIdx = sGeo.index ? sGeo.toNonIndexed() : sGeo;
     const pos = nonIdx.getAttribute('position');
@@ -577,9 +673,9 @@ export function buildGpuAirfieldGroup(
     if (nonIdx !== sGeo) nonIdx.dispose();
     sGeo.dispose();
 
-    for (let i = 0; i < xzPts.length; i++) {
-      const a = xzPts[i];
-      const b = xzPts[(i + 1) % xzPts.length];
+    for (let i = 0; i < built.outerXZ.length; i++) {
+      const a = built.outerXZ[i];
+      const b = built.outerXZ[(i + 1) % built.outerXZ.length];
       apronEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
     }
   }
@@ -595,23 +691,15 @@ export function buildGpuAirfieldGroup(
     });
   }
 
-  // 2. Terminals: crisp flat 2D footprints (NEVER cover 2D airplanes!) + 3D extruded concourses & ATC tower
+  // 2. Terminals & Concourses: crisp hole-aware flat 2D footprints + 3D extruded concourses & ATC tower
   let firstTermPt: [number, number] | null = null;
   for (const term of surface.terminals ?? []) {
-    if (term.coords.length < 3) continue;
-    const shape = new THREE.Shape();
-    const xzPts: Array<[number, number]> = [];
-    term.coords.forEach(([lat, lon], idx) => {
-      const [x, z] = latLonToLocalXZ(lat, lon, anchorMx, anchorMy);
-      if (!firstTermPt) firstTermPt = [x, z];
-      xzPts.push([x, z]);
-      if (idx === 0) shape.moveTo(x, -z);
-      else shape.lineTo(x, -z);
-    });
-    shape.closePath();
+    const built = buildShapeFromLatLon(term.coords, term.holes, anchorMx, anchorMy);
+    if (!built) continue;
+    if (!firstTermPt) firstTermPt = built.outerXZ[0];
 
-    // Flat 2D Terminal Footprint
-    const flatGeo = new THREE.ShapeGeometry(shape);
+    // Flat 2D Terminal Footprint (with interior courtyard holes preserved)
+    const flatGeo = new THREE.ShapeGeometry(built.shape);
     flatGeo.rotateX(-Math.PI / 2);
     const flatNonIdx = flatGeo.index ? flatGeo.toNonIndexed() : flatGeo;
     const fPos = flatNonIdx.getAttribute('position');
@@ -621,14 +709,24 @@ export function buildGpuAirfieldGroup(
     if (flatNonIdx !== flatGeo) flatNonIdx.dispose();
     flatGeo.dispose();
 
-    for (let i = 0; i < xzPts.length; i++) {
-      const a = xzPts[i];
-      const b = xzPts[(i + 1) % xzPts.length];
+    for (let i = 0; i < built.outerXZ.length; i++) {
+      const a = built.outerXZ[i];
+      const b = built.outerXZ[(i + 1) % built.outerXZ.length];
       termFlatEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
     }
+    for (const hole of term.holes ?? []) {
+      const holeXZ = hole.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
+      for (let i = 0; i < holeXZ.length; i++) {
+        const a = holeXZ[i];
+        const b = holeXZ[(i + 1) % holeXZ.length];
+        termFlatEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
+      }
+    }
 
-    // 3D Extruded Terminal Building (visible only in 3D tilted view)
-    const ext = new THREE.ExtrudeGeometry(shape, {depth: 15 * mercScale, bevelEnabled: false});
+    // 3D Extruded Terminal / Concourse / Hangar Building (height scaled by building kind)
+    const heightM =
+      term.buildingKind === 'hangar' ? 9.5 : term.buildingKind === 'concourse' ? 13.5 : 16.5;
+    const ext = new THREE.ExtrudeGeometry(built.shape, {depth: heightM * mercScale, bevelEnabled: false});
     ext.rotateX(-Math.PI / 2);
     const nonIdx = ext.index ? ext.toNonIndexed() : ext;
     const pos = nonIdx.getAttribute('position');
@@ -638,11 +736,19 @@ export function buildGpuAirfieldGroup(
     if (nonIdx !== ext) nonIdx.dispose();
     ext.dispose();
 
-    for (let i = 0; i < xzPts.length; i++) {
-      const a = xzPts[i];
-      const b = xzPts[(i + 1) % xzPts.length];
-      terminal3DEdgeSegs.push(a[0], 15.2 * mercScale, a[1], b[0], 15.2 * mercScale, b[1]);
+    for (let i = 0; i < built.outerXZ.length; i++) {
+      const a = built.outerXZ[i];
+      const b = built.outerXZ[(i + 1) % built.outerXZ.length];
+      terminal3DEdgeSegs.push(a[0], (heightM + 0.2) * mercScale, a[1], b[0], (heightM + 0.2) * mercScale, b[1]);
     }
+
+    terminalContours.push({
+      centerXZ: term.center
+        ? latLonToLocalXZ(term.center[0], term.center[1], anchorMx, anchorMy)
+        : built.outerXZ[0],
+      outerXZ: built.outerXZ,
+      isHangar: term.buildingKind === 'hangar',
+    });
 
     const tLabel = (term.name || term.ref || '').trim();
     if (tLabel && term.center) {
@@ -665,27 +771,40 @@ export function buildGpuAirfieldGroup(
     });
   }
 
-  // Build Procedural 3D ATC Control Tower next to terminal/anchor inside terminal3DGroup
+  // Build Procedural 3D ATC Control Tower + ASR Radar Antenna next to terminal/anchor inside terminal3DGroup
   const towerX = firstTermPt ? firstTermPt[0] + 45 * mercScale : 120 * mercScale;
   const towerZ = firstTermPt ? firstTermPt[1] - 45 * mercScale : -120 * mercScale;
   const shaftGeo = new THREE.CylinderGeometry(5.5 * mercScale, 7.5 * mercScale, 54 * mercScale, 12);
   const shaftMat = new THREE.MeshStandardMaterial({color: '#64748B', roughness: 0.55, metalness: 0.25});
   const shaft = new THREE.Mesh(shaftGeo, shaftMat);
   shaft.position.set(towerX, 27 * mercScale, towerZ);
+  shaft.castShadow = true;
+  shaft.receiveShadow = true;
   const cabGeo = new THREE.CylinderGeometry(12.5 * mercScale, 8 * mercScale, 11 * mercScale, 8);
   const cabMat = new THREE.MeshStandardMaterial({color: '#0EA5E9', roughness: 0.12, metalness: 0.4});
   const cab = new THREE.Mesh(cabGeo, cabMat);
   cab.position.set(towerX, 58 * mercScale, towerZ);
+  cab.castShadow = true;
   const capGeo = new THREE.CylinderGeometry(3 * mercScale, 13 * mercScale, 4.5 * mercScale, 8);
   const capMat = new THREE.MeshStandardMaterial({color: '#1E293B', roughness: 0.5, metalness: 0.3});
   const cap = new THREE.Mesh(capGeo, capMat);
   cap.position.set(towerX, 65.5 * mercScale, towerZ);
+  cap.castShadow = true;
   const beaconGeo = new THREE.SphereGeometry(2.2 * mercScale, 8, 8);
   const beaconMat = new THREE.MeshBasicMaterial({color: '#EF4444'});
   const beacon = new THREE.Mesh(beaconGeo, beaconMat);
   beacon.position.set(towerX, 69 * mercScale, towerZ);
-  terminal3DGroup.add(shaft, cab, cap, beacon);
-  disposables.push(shaftGeo, shaftMat, cabGeo, cabMat, capGeo, capMat, beaconGeo, beaconMat);
+  const asrMastGeo = new THREE.CylinderGeometry(1.1 * mercScale, 1.5 * mercScale, 18 * mercScale, 8);
+  const asrMast = new THREE.Mesh(asrMastGeo, shaftMat);
+  asrMast.position.set(towerX + 26 * mercScale, 9 * mercScale, towerZ + 14 * mercScale);
+  asrMast.castShadow = true;
+  const asrDishGeo = new THREE.BoxGeometry(7.2 * mercScale, 2.8 * mercScale, 1.4 * mercScale);
+  const asrDishMat = new THREE.MeshStandardMaterial({color: '#F8FAFC', roughness: 0.35, metalness: 0.65});
+  const asrDish = new THREE.Mesh(asrDishGeo, asrDishMat);
+  asrDish.position.set(towerX + 26 * mercScale, 19.2 * mercScale, towerZ + 14 * mercScale);
+  asrDish.castShadow = true;
+  terminal3DGroup.add(shaft, cab, cap, beacon, asrMast, asrDish);
+  disposables.push(shaftGeo, shaftMat, cabGeo, cabMat, capGeo, capMat, beaconGeo, beaconMat, asrMastGeo, asrDishGeo, asrDishMat);
 
   // 3. Collect True Runway Centerline Geometry First (strict hold-short exclusion!)
   const runways = applyDisplacedThresholds(surface.icao, surface.runways);
@@ -871,62 +990,61 @@ export function buildGpuAirfieldGroup(
     }
   }
 
-  // Stand lead-in golden taxilines
+  // Stand lead-in golden taxilines + holding position hold-short bars
   for (const st of surface.stands ?? []) {
     if (!st.coords || st.coords.length < 2) continue;
     const ptsXZ = st.coords.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
     appendSmoothTaxiRibbonXZ(ptsXZ, 1.05 * mercScale, 0, twyLineVerts, false);
   }
+  for (const hp of surface.holdingPositions ?? []) {
+    if (hp.coords && hp.coords.length >= 2) {
+      const ptsXZ = hp.coords.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
+      appendSmoothTaxiRibbonXZ(ptsXZ, 0.9 * mercScale, 0, rwyDispArrowVerts, false);
+    }
+  }
 
-  // 5. Complete True-Scale Runways (Blast Pads, Displaced Thresholds, Piano Keys, Numbers, TDZ, Aiming Point, Edge Stripes, RCL, TDZL, PAPI, ALSF-II, SFO Green)
+  // 5. Complete True-Scale Runways (Exact Polyline Alignment, Blast Pads, Displaced Thresholds, Piano Keys, Numbers, TDZ, Aiming Point, Edge Stripes, RCL, TDZL, PAPI, ALSF-II, SFO Green)
   for (const rwy of runways) {
     if (rwy.coords.length < 2) continue;
-    const pA = latLonToLocalXZ(rwy.coords[0][0], rwy.coords[0][1], anchorMx, anchorMy);
-    const pB = latLonToLocalXZ(
-      rwy.coords[rwy.coords.length - 1][0],
-      rwy.coords[rwy.coords.length - 1][1],
-      anchorMx,
-      anchorMy,
-    );
     const ptsXZ = rwy.coords.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
+    const cumArc = polyArcLengthsXZ(ptsXZ);
+    const totalMercLen = cumArc[cumArc.length - 1];
+    if (totalMercLen < 120) continue;
 
+    const pA = ptsXZ[0];
+    const pB = ptsXZ[ptsXZ.length - 1];
+    const startSample = samplePolylineXZ(ptsXZ, cumArc, 0);
+    const endSample = samplePolylineXZ(ptsXZ, cumArc, totalMercLen);
     const rwyW = (rwy.widthM ?? 45) * mercScale;
     const halfW = rwyW * 0.5;
-    const dx = pB[0] - pA[0];
-    const dz = pB[1] - pA[1];
-    const totalMercLen = Math.hypot(dx, dz);
-    if (totalMercLen < 120) continue;
-    const ux = dx / totalMercLen;
-    const uz = dz / totalMercLen;
-    const rx = -uz;
-    const rz = ux;
     const realLenM = totalMercLen / mercScale;
 
-    // Pavement & shoulder (true geographic scale)
+    // Pavement & shoulder (true geographic polyline)
     appendSmoothTaxiRibbonXZ(ptsXZ, halfW + 7 * mercScale, 0, rwyShoulderVerts, false);
     appendSmoothTaxiRibbonXZ(ptsXZ, halfW, 0, rwyDeckVerts, false);
 
-    // Blast Pads / Stopways (65m behind each threshold with yellow chevron stripes)
+    // Blast Pads / Stopways (65m behind each end tangent with yellow chevron stripes)
     const blastLen = 65 * mercScale;
     for (const endSpec of [
-      {pt: pA, outX: -ux, outZ: -uz},
-      {pt: pB, outX: ux, outZ: uz},
+      {pt: pA, outX: -startSample.ux, outZ: -startSample.uz},
+      {pt: pB, outX: endSample.ux, outZ: endSample.uz},
     ]) {
+      const eRx = -endSpec.outZ;
+      const eRz = endSpec.outX;
       const bx = endSpec.pt[0] + endSpec.outX * (blastLen * 0.5);
       const bz = endSpec.pt[1] + endSpec.outZ * (blastLen * 0.5);
-      appendRectXZ(bx, bz, endSpec.outX, endSpec.outZ, rx, rz, blastLen * 0.5, halfW * 0.94, 0, rwyBlastPadVerts);
-      // Yellow chevron stripes across blast pad
+      appendRectXZ(bx, bz, endSpec.outX, endSpec.outZ, eRx, eRz, blastLen * 0.5, halfW * 0.94, 0, rwyBlastPadVerts);
       for (const frac of [0.28, 0.65]) {
         const cx = endSpec.pt[0] + endSpec.outX * (blastLen * frac);
         const cz = endSpec.pt[1] + endSpec.outZ * (blastLen * frac);
         for (const sgn of [-1, 1]) {
-          const cux = (endSpec.outX * 0.72 + rx * sgn * 0.68);
-          const cuz = (endSpec.outZ * 0.72 + rz * sgn * 0.68);
+          const cux = endSpec.outX * 0.72 + eRx * sgn * 0.68;
+          const cuz = endSpec.outZ * 0.72 + eRz * sgn * 0.68;
           const crx = -cuz;
           const crz = cux;
           appendRectXZ(
-            cx + rx * sgn * (halfW * 0.36),
-            cz + rz * sgn * (halfW * 0.36),
+            cx + eRx * sgn * (halfW * 0.36),
+            cz + eRz * sgn * (halfW * 0.36),
             cux,
             cuz,
             crx,
@@ -940,95 +1058,118 @@ export function buildGpuAirfieldGroup(
       }
     }
 
-    // Runway Edge Stripes (true scale)
-    for (const side of [-1, 1]) {
-      appendRectXZ(
-        pA[0] + ux * (totalMercLen * 0.5) + rx * (halfW * 0.92 * side),
-        pA[1] + uz * (totalMercLen * 0.5) + rz * (halfW * 0.92 * side),
-        ux,
-        uz,
-        rx,
-        rz,
-        totalMercLen * 0.5,
-        Math.max(0.75 * mercScale, rwyW * 0.022),
-        0,
-        rwyWhiteMarkVerts,
-      );
+    // Runway Edge Stripes along exact polyline segments
+    const edgeStripeHalfW = Math.max(0.75 * mercScale, rwyW * 0.022);
+    for (let si = 0; si < ptsXZ.length - 1; si++) {
+      const sa = ptsXZ[si];
+      const sb = ptsXZ[si + 1];
+      const sdx = sb[0] - sa[0];
+      const sdz = sb[1] - sa[1];
+      const slen = Math.hypot(sdx, sdz);
+      if (slen < 1) continue;
+      const sux = sdx / slen;
+      const suz = sdz / slen;
+      const srx = -suz;
+      const srz = sux;
+      for (const side of [-1, 1]) {
+        appendRectXZ(
+          sa[0] + sux * (slen * 0.5) + srx * (halfW * 0.92 * side),
+          sa[1] + suz * (slen * 0.5) + srz * (halfW * 0.92 * side),
+          sux,
+          suz,
+          srx,
+          srz,
+          slen * 0.5,
+          edgeStripeHalfW,
+          0,
+          rwyWhiteMarkVerts,
+        );
+      }
     }
 
     const dispA = Math.min(realLenM * 0.34, Math.max(0, rwy.dispStartM ?? 0)) * mercScale;
     const dispB = Math.min(realLenM * 0.34, Math.max(0, rwy.dispEndM ?? 0)) * mercScale;
 
     // Displaced threshold lead-in arrows & transverse white threshold bar
-    const drawDisplacedEnd = (
-      endPt: [number, number],
-      inUx: number,
-      inUz: number,
-      dispMerc: number,
-    ) => {
+    const drawDisplacedEnd = (fromStart: boolean, dispMerc: number) => {
       if (dispMerc < 15 * mercScale) return;
-      const barX = endPt[0] + inUx * dispMerc;
-      const barZ = endPt[1] + inUz * dispMerc;
-      appendRectXZ(barX, barZ, inUx, inUz, rx, rz, 1.9 * mercScale, halfW * 0.92, 0, rwyWhiteMarkVerts);
+      const barDist = fromStart ? dispMerc : totalMercLen - dispMerc;
+      const barSample = samplePolylineXZ(ptsXZ, cumArc, barDist);
+      const inUx = fromStart ? barSample.ux : -barSample.ux;
+      const inUz = fromStart ? barSample.uz : -barSample.uz;
+      const bRx = -inUz;
+      const bRz = inUx;
+      appendRectXZ(barSample.x, barSample.z, inUx, inUz, bRx, bRz, 1.9 * mercScale, halfW * 0.92, 0, rwyWhiteMarkVerts);
+
       const steps = Math.max(1, Math.min(8, Math.floor(dispMerc / (45 * mercScale))));
       for (let k = 0; k < steps; k++) {
-        const d = (k + 0.5) * (dispMerc / steps);
-        appendRectXZ(
-          endPt[0] + inUx * d,
-          endPt[1] + inUz * d,
-          inUx,
-          inUz,
-          rx,
-          rz,
-          10 * mercScale,
-          1.45 * mercScale,
-          0,
-          rwyDispArrowVerts,
-        );
+        const dLocal = (k + 0.5) * (dispMerc / steps);
+        const s = samplePolylineXZ(ptsXZ, cumArc, fromStart ? dLocal : totalMercLen - dLocal);
+        const aux = fromStart ? s.ux : -s.ux;
+        const auz = fromStart ? s.uz : -s.uz;
+        appendRectXZ(s.x, s.z, aux, auz, -auz, aux, 10 * mercScale, 1.45 * mercScale, 0, rwyDispArrowVerts);
       }
       const edgeSteps = Math.max(2, Math.floor(dispMerc / (45 * mercScale)));
       for (let k = 0; k <= edgeSteps; k++) {
-        const d = (k / edgeSteps) * dispMerc;
-        pushLight(endPt[0] + inUx * d + rx * (halfW * 1.03), endPt[1] + inUz * d + rz * (halfW * 1.03), [0.95, 0.24, 0.24], 12.8, 3, 0);
-        pushLight(endPt[0] + inUx * d - rx * (halfW * 1.03), endPt[1] + inUz * d - rz * (halfW * 1.03), [0.95, 0.24, 0.24], 12.8, 3, 0);
+        const dLocal = (k / edgeSteps) * dispMerc;
+        const s = samplePolylineXZ(ptsXZ, cumArc, fromStart ? dLocal : totalMercLen - dLocal);
+        const srx = -s.uz;
+        const srz = s.ux;
+        pushLight(s.x + srx * (halfW * 1.03), s.z + srz * (halfW * 1.03), [0.95, 0.24, 0.24], 12.8, 3, 0);
+        pushLight(s.x - srx * (halfW * 1.03), s.z - srz * (halfW * 1.03), [0.95, 0.24, 0.24], 12.8, 3, 0);
       }
     };
 
-    drawDisplacedEnd(pA, ux, uz, dispA);
-    drawDisplacedEnd(pB, -ux, -uz, dispB);
+    drawDisplacedEnd(true, dispA);
+    drawDisplacedEnd(false, dispB);
 
-    // Centerline white dashes strictly between displaced thresholds
+    // Centerline white dashes strictly between displaced thresholds following runway polyline
     const usableStart = dispA + 95 * mercScale;
     const usableEnd = totalMercLen - dispB - 95 * mercScale;
     const dashStep = 54 * mercScale;
     for (let d = usableStart; d < usableEnd; d += dashStep) {
-      appendRectXZ(
-        pA[0] + ux * (d + 14 * mercScale),
-        pA[1] + uz * (d + 14 * mercScale),
-        ux,
-        uz,
-        rx,
-        rz,
-        14 * mercScale,
-        1.1 * mercScale,
-        0,
-        rwyWhiteMarkVerts,
-      );
+      const ds = samplePolylineXZ(ptsXZ, cumArc, d + 14 * mercScale);
+      appendRectXZ(ds.x, ds.z, ds.ux, ds.uz, -ds.uz, ds.ux, 14 * mercScale, 1.1 * mercScale, 0, rwyWhiteMarkVerts);
     }
 
     // Piano keys + Runway Designator + Aiming Point + Full TDZ Bars + TDZL + PAPI + ALSF-II Approach per threshold
     const brg = computeBearingDeg(rwy.coords[0], rwy.coords[rwy.coords.length - 1]);
     const [aLbl, bLbl] = deriveRunwayEndLabels(rwy.ref, brg);
+    const threshASample = samplePolylineXZ(ptsXZ, cumArc, dispA);
+    const threshBSample = samplePolylineXZ(ptsXZ, cumArc, totalMercLen - dispB);
     const ends = [
-      {pt: pA, inUx: ux, inUz: uz, disp: dispA, label: aLbl, headingDeg: brg},
-      {pt: pB, inUx: -ux, inUz: -uz, disp: dispB, label: bLbl, headingDeg: (brg + 180) % 360},
+      {
+        pt: pA,
+        threshX: threshASample.x,
+        threshZ: threshASample.z,
+        inUx: threshASample.ux,
+        inUz: threshASample.uz,
+        disp: dispA,
+        label: aLbl,
+      },
+      {
+        pt: pB,
+        threshX: threshBSample.x,
+        threshZ: threshBSample.z,
+        inUx: -threshBSample.ux,
+        inUz: -threshBSample.uz,
+        disp: dispB,
+        label: bLbl,
+      },
     ];
 
     for (const end of ends) {
-      const threshX = end.pt[0] + end.inUx * end.disp;
-      const threshZ = end.pt[1] + end.inUz * end.disp;
+      const threshX = end.threshX;
+      const threshZ = end.threshZ;
       const endRx = -end.inUz;
       const endRz = end.inUx;
+      const endHdgDeg = ((Math.atan2(end.inUx, -end.inUz) * 180) / Math.PI + 360) % 360;
+      runwayEndMarkers.push({
+        lat: myToLat(anchorMy + threshZ / MERCATOR_WORLD_M),
+        lon: mxToLon(anchorMx + threshX / MERCATOR_WORLD_M),
+        ident: end.label,
+        headingDeg: endHdgDeg,
+      });
 
       // Piano Key Threshold Bars (10 crisp bars scaled inside runway width)
       const halfBars = rwyW / mercScale >= 50 ? 6 : 4;
@@ -1107,7 +1248,7 @@ export function buildGpuAirfieldGroup(
         }
       }
 
-      // High-Res Rotating Runway Designation Number painted right on pavement
+      // High-Res Rotating Runway Designation Number aligned directly to Mercator runway tangent
       const numTex = createRunwayNumberTexture(end.label, isSfo);
       const numMat = new THREE.MeshBasicMaterial({
         map: numTex,
@@ -1124,7 +1265,7 @@ export function buildGpuAirfieldGroup(
         0,
         threshZ + end.inUz * (62 * mercScale),
       );
-      numMesh.rotation.y = -THREE.MathUtils.degToRad(end.headingDeg);
+      numMesh.rotation.y = -Math.atan2(end.inUx, -end.inUz);
       numMesh.renderOrder = -12;
       group.add(numMesh);
       disposables.push(numTex, numMat, numGeo);
@@ -1241,20 +1382,20 @@ export function buildGpuAirfieldGroup(
       }
     }
 
-    // High-Intensity Runway Edge Lights + Centerline RCL Lights (White -> Red/White -> Red)
+    // High-Intensity Runway Edge Lights + Centerline RCL Lights following exact polyline
     const rwyEdgeSteps = Math.max(8, Math.floor(realLenM / 68));
     for (let k = 0; k <= rwyEdgeSteps; k++) {
-      const f = k / rwyEdgeSteps;
-      const distFromA = f * totalMercLen;
+      const distFromA = (k / rwyEdgeSteps) * totalMercLen;
       if (distFromA < dispA || distFromA > totalMercLen - dispB) continue;
-      const px = pA[0] + dx * f;
-      const pz = pA[1] + dz * f;
+      const s = samplePolylineXZ(ptsXZ, cumArc, distFromA);
+      const srx = -s.uz;
+      const srz = s.ux;
       const distToEndM = Math.min(distFromA - dispA, totalMercLen - dispB - distFromA) / mercScale;
       const isCaution = distToEndM < 600;
       const edgeCol: [number, number, number] = isCaution ? [1.0, 0.72, 0.1] : [1.0, 1.0, 1.0];
       const tier = k % 3 === 0 ? 5 : k % 2 === 0 ? 3 : 1;
-      pushLight(px + rx * (halfW * 1.04), pz + rz * (halfW * 1.04), edgeCol, 11.4, tier, 0, 0, 52);
-      pushLight(px - rx * (halfW * 1.04), pz - rz * (halfW * 1.04), edgeCol, 11.4, tier, 0, 0, 52);
+      pushLight(s.x + srx * (halfW * 1.04), s.z + srz * (halfW * 1.04), edgeCol, 11.4, tier, 0, 0, 52);
+      pushLight(s.x - srx * (halfW * 1.04), s.z - srz * (halfW * 1.04), edgeCol, 11.4, tier, 0, 0, 52);
 
       // Runway Centerline Lights (RCL: red last 300m, alt red/white 300-900m, white middle)
       const rclCol: [number, number, number] =
@@ -1263,9 +1404,191 @@ export function buildGpuAirfieldGroup(
           : distToEndM < 900 && k % 2 === 0
             ? [1.0, 0.22, 0.22]
             : [1.0, 1.0, 1.0];
-      pushLight(px, pz, rclCol, 12.6, tier, 0, 0, 44);
+      pushLight(s.x, s.z, rclCol, 12.6, tier, 0, 0, 44);
     }
   }
+
+  // 6. OSM-Placed Airport Ground Equipment (Jetbridges, Pushback Tugs, GPU/Loader Carts, Airfield Windsock)
+  const standPositionsXZ: Array<{x: number; z: number; yaw: number}> = [];
+  for (const st of surface.stands ?? []) {
+    if (standPositionsXZ.length >= 140) break;
+    let sx = 0;
+    let sz = 0;
+    let yaw = 0;
+    if (st.coords && st.coords.length >= 2) {
+      const a = latLonToLocalXZ(st.coords[0][0], st.coords[0][1], anchorMx, anchorMy);
+      const b = latLonToLocalXZ(st.coords[st.coords.length - 1][0], st.coords[st.coords.length - 1][1], anchorMx, anchorMy);
+      sx = b[0];
+      sz = b[1];
+      yaw = Math.atan2(b[0] - a[0], b[1] - a[1]);
+    } else if (Number.isFinite(st.lat) && Number.isFinite(st.lon)) {
+      const p = latLonToLocalXZ(st.lat!, st.lon!, anchorMx, anchorMy);
+      sx = p[0];
+      sz = p[1];
+    } else {
+      continue;
+    }
+    if (!isInsideAnyRunway(sx, sz, 20)) {
+      standPositionsXZ.push({x: sx, z: sz, yaw});
+    }
+  }
+  // Fall back to OSM gates if stands array is sparse
+  if (standPositionsXZ.length < 4) {
+    for (const g of surface.gates ?? []) {
+      if (standPositionsXZ.length >= 120) break;
+      const p = latLonToLocalXZ(g.lat, g.lon, anchorMx, anchorMy);
+      if (!isInsideAnyRunway(p[0], p[1], 20)) {
+        standPositionsXZ.push({x: p[0], z: p[1], yaw: 0});
+      }
+    }
+  }
+
+  if (standPositionsXZ.length > 0) {
+    const dummy = new THREE.Object3D();
+    const tugGeo = new THREE.BoxGeometry(2.6 * mercScale, 1.5 * mercScale, 4.8 * mercScale);
+    const tugMat = new THREE.MeshStandardMaterial({color: '#F59E0B', roughness: 0.42, metalness: 0.25});
+    const tugInst = new THREE.InstancedMesh(tugGeo, tugMat, standPositionsXZ.length);
+    tugInst.castShadow = true;
+    tugInst.receiveShadow = true;
+
+    const gpuGeo = new THREE.BoxGeometry(1.9 * mercScale, 1.35 * mercScale, 3.3 * mercScale);
+    const gpuMat = new THREE.MeshStandardMaterial({color: '#38BDF8', roughness: 0.48, metalness: 0.3});
+    const gpuInst = new THREE.InstancedMesh(gpuGeo, gpuMat, standPositionsXZ.length);
+    gpuInst.castShadow = true;
+    gpuInst.receiveShadow = true;
+
+    const bridgeTransforms: THREE.Matrix4[] = [];
+    const bridgeGeo = new THREE.BoxGeometry(2.8 * mercScale, 3.0 * mercScale, 1.0);
+    const bridgeMat = new THREE.MeshStandardMaterial({color: '#CBD5E1', roughness: 0.36, metalness: 0.5});
+
+    for (let i = 0; i < standPositionsXZ.length; i++) {
+      const sp = standPositionsXZ[i];
+      const cosY = Math.cos(sp.yaw);
+      const sinY = Math.sin(sp.yaw);
+
+      // Pushback tug parked ahead-right of stand nose mark
+      dummy.position.set(
+        sp.x + (sinY * 14 + cosY * 4.5) * mercScale,
+        0.75 * mercScale,
+        sp.z + (cosY * 14 - sinY * 4.5) * mercScale,
+      );
+      dummy.rotation.set(0, sp.yaw + 0.15, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      tugInst.setMatrixAt(i, dummy.matrix);
+
+      // GPU / belt-loader cart beside starboard wing area
+      dummy.position.set(
+        sp.x + (-cosY * 9.5 - sinY * 3.0) * mercScale,
+        0.68 * mercScale,
+        sp.z + (sinY * 9.5 - cosY * 3.0) * mercScale,
+      );
+      dummy.rotation.set(0, sp.yaw + Math.PI / 2, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      gpuInst.setMatrixAt(i, dummy.matrix);
+
+      // Connect stand to closest non-hangar terminal perimeter edge with an elevated jetbridge
+      if (terminalContours.length > 0 && bridgeTransforms.length < 96) {
+        let bestX = 0;
+        let bestZ = 0;
+        let bestDist = Infinity;
+        for (const tc of terminalContours) {
+          if (tc.isHangar) continue;
+          for (const pt of tc.outerXZ) {
+            const d = Math.hypot(pt[0] - sp.x, pt[1] - sp.z);
+            if (d < bestDist) {
+              bestDist = d;
+              bestX = pt[0];
+              bestZ = pt[1];
+            }
+          }
+        }
+        const minBr = 14 * mercScale;
+        const maxBr = 105 * mercScale;
+        if (bestDist >= minBr && bestDist <= maxBr) {
+          const midX = (sp.x + bestX) * 0.5;
+          const midZ = (sp.z + bestZ) * 0.5;
+          const brYaw = Math.atan2(bestX - sp.x, bestZ - sp.z);
+          dummy.position.set(midX, 5.2 * mercScale, midZ);
+          dummy.rotation.set(0, brYaw, 0);
+          dummy.scale.set(1, 1, Math.max(8 * mercScale, bestDist - 8 * mercScale));
+          dummy.updateMatrix();
+          bridgeTransforms.push(dummy.matrix.clone());
+        }
+      }
+    }
+
+    tugInst.instanceMatrix.needsUpdate = true;
+    gpuInst.instanceMatrix.needsUpdate = true;
+    terminal3DGroup.add(tugInst, gpuInst);
+    disposables.push(tugGeo, tugMat, gpuGeo, gpuMat);
+
+    if (bridgeTransforms.length > 0) {
+      const bridgeInst = new THREE.InstancedMesh(bridgeGeo, bridgeMat, bridgeTransforms.length);
+      bridgeInst.castShadow = true;
+      bridgeInst.receiveShadow = true;
+      for (let i = 0; i < bridgeTransforms.length; i++) {
+        bridgeInst.setMatrixAt(i, bridgeTransforms[i]);
+      }
+      bridgeInst.instanceMatrix.needsUpdate = true;
+      terminal3DGroup.add(bridgeInst);
+      disposables.push(bridgeGeo, bridgeMat);
+    } else {
+      bridgeGeo.dispose();
+      bridgeMat.dispose();
+    }
+  }
+
+  // Airfield 3D METAR Windsock near primary runway / tower (always outside runway strips)
+  let sockX = towerX - 28 * mercScale;
+  let sockZ = towerZ + 28 * mercScale;
+  if (isInsideAnyRunway(sockX, sockZ, 28)) {
+    sockX = firstTermPt ? firstTermPt[0] : 95 * mercScale;
+    sockZ = firstTermPt ? firstTermPt[1] : -95 * mercScale;
+  }
+  const windsockRoot = new THREE.Group();
+  windsockRoot.position.set(sockX, 0, sockZ);
+  const wsMastGeo = new THREE.CylinderGeometry(0.28 * mercScale, 0.36 * mercScale, 12 * mercScale, 8);
+  const wsMastMat = new THREE.MeshStandardMaterial({color: '#F8FAFC', roughness: 0.4, metalness: 0.3});
+  const wsMast = new THREE.Mesh(wsMastGeo, wsMastMat);
+  wsMast.position.y = 6 * mercScale;
+  wsMast.castShadow = true;
+  const windsockYawPivot = new THREE.Group();
+  windsockYawPivot.position.y = 11.8 * mercScale;
+  const windsockTiltPivot = new THREE.Group();
+  const wsConeGeo = new THREE.CylinderGeometry(0.42 * mercScale, 1.05 * mercScale, 5.4 * mercScale, 10, 5, true);
+  wsConeGeo.translate(0, 2.7 * mercScale, 0);
+  wsConeGeo.rotateX(Math.PI / 2);
+  // Color alternating international orange & white stripes along sock length
+  const wsPosAttr = wsConeGeo.getAttribute('position');
+  const wsCols = new Float32Array(wsPosAttr.count * 3);
+  for (let i = 0; i < wsPosAttr.count; i++) {
+    const zVal = wsPosAttr.getZ(i);
+    const band = Math.floor((zVal / (5.4 * mercScale)) * 5);
+    const isOrange = band % 2 === 0;
+    wsCols[i * 3] = isOrange ? 0.98 : 0.98;
+    wsCols[i * 3 + 1] = isOrange ? 0.45 : 0.98;
+    wsCols[i * 3 + 2] = isOrange ? 0.08 : 0.98;
+  }
+  wsConeGeo.setAttribute('color', new THREE.BufferAttribute(wsCols, 3));
+  const wsConeMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    side: THREE.DoubleSide,
+    roughness: 0.65,
+    metalness: 0.05,
+  });
+  const wsCone = new THREE.Mesh(wsConeGeo, wsConeMat);
+  wsCone.castShadow = true;
+  windsockTiltPivot.add(wsCone);
+  windsockYawPivot.add(windsockTiltPivot);
+  windsockRoot.add(wsMast, windsockYawPivot);
+  terminal3DGroup.add(windsockRoot);
+  disposables.push(wsMastGeo, wsMastMat, wsConeGeo, wsConeMat);
+
+  let windTargetYawRad = 0;
+  let windTargetLift = 0.25;
+  let windSpeedCurrent = 6;
 
   // Build GPU Meshes (EVERY flat surface sets depthTest: false & depthWrite: false for ZERO shaking/Z-fighting!)
   const makeTriMesh = (
@@ -1273,13 +1596,17 @@ export function buildGpuAirfieldGroup(
     verts: number[],
     mat: THREE.Material,
     renderOrder: number,
+    shadows?: {cast?: boolean; receive?: boolean; computeNormals?: boolean},
   ) => {
     if (verts.length === 0) return;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    if (shadows?.computeNormals) geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, mat);
     mesh.renderOrder = renderOrder;
     mesh.frustumCulled = false;
+    if (shadows?.cast) mesh.castShadow = true;
+    if (shadows?.receive) mesh.receiveShadow = true;
     targetGroup.add(mesh);
     disposables.push(geo, mat);
   };
@@ -1361,6 +1688,7 @@ export function buildGpuAirfieldGroup(
       side: THREE.DoubleSide,
     }),
     5,
+    {cast: true, receive: true, computeNormals: true},
   );
   makeLines(terminal3DGroup, terminal3DEdgeSegs, '#38BDF8', 0.8, false, 6, true);
 
@@ -1520,12 +1848,31 @@ export function buildGpuAirfieldGroup(
     lightMat,
     taxiwayLabels,
     apronLabels,
+    runwayEndMarkers,
     set3DMode: (is3D: boolean) => {
       terminal3DGroup.visible = is3D;
       terminalFlatGroup.visible = !is3D;
     },
     setZoom: (zoom: number) => {
       thinLinesGroup.visible = zoom < 12.2;
+    },
+    setWind: (dirDeg: number | null, speedKts: number) => {
+      windSpeedCurrent = Math.max(0, speedKts || 0);
+      // Wind blows FROM dirDeg TOWARD (dirDeg + 180)
+      if (dirDeg != null && Number.isFinite(dirDeg)) {
+        const blowRad = ((dirDeg + 180) * Math.PI) / 180;
+        // Three.js +Z = South; sin(hdg), -cos(hdg) points along true heading -> yaw around Y:
+        windTargetYawRad = Math.atan2(Math.sin(blowRad), -Math.cos(blowRad));
+      }
+      // 0 kt -> droops down (-1.05 rad), 15+ kt -> horizontal (~0 rad)
+      windTargetLift = -THREE.MathUtils.clamp(1.05 - (windSpeedCurrent / 16) * 0.98, 0.04, 1.05);
+    },
+    tickAnimation: (timeSec: number) => {
+      asrDish.rotation.y = timeSec * 1.15;
+      windsockYawPivot.rotation.y =
+        windTargetYawRad + Math.sin(timeSec * 1.4) * Math.min(0.14, 0.02 + windSpeedCurrent * 0.005);
+      windsockTiltPivot.rotation.x =
+        windTargetLift + Math.sin(timeSec * (2.6 + windSpeedCurrent * 0.12)) * Math.min(0.12, 0.015 + windSpeedCurrent * 0.004);
     },
     source: surface.source,
     dispose: () => {
@@ -1566,6 +1913,17 @@ export class PersistentAirfieldStore {
   public getInstant(icao: string, lat: number, lon: number): AirfieldSurfaceData | null {
     const key = icao.toUpperCase();
     const hit = this.memCache.get(key);
+    if (hit && hit.source === 'osm-overpass') return hit;
+
+    const packed = getPackedAirfieldSync(key);
+    if (packed) {
+      const normalized: AirfieldSurfaceData = {
+        ...packed,
+        runways: applyDisplacedThresholds(key, packed.runways),
+      };
+      this.memCache.set(key, normalized);
+      return normalized;
+    }
     if (hit) return hit;
 
     const curatedRunways = buildCuratedSeedSurface(key);
@@ -1598,29 +1956,51 @@ export class PersistentAirfieldStore {
         Math.hypot(b.lat - priorityLat, b.lon - priorityLon),
     );
 
-    // 1) Seed curated runways synchronously & hydrate IndexedDB hits immediately (zero Overpass flood on boot)
+    // 1) Seed curated runways synchronously on Frame-0
     for (const ap of sorted) {
       this.getInstant(ap.icao, ap.lat, ap.lon);
     }
 
+    // 2) Atomically hydrate ALL 28 hub layouts at once from static /data/airfields-pack.json + IndexedDB cache
     void (async () => {
-      await Promise.all(
-        sorted.map(async (ap) => {
-          const hit = await loadCachedSurface(ap.icao);
-          if (hit && (hit.runways.length > 0 || hit.taxiways.length > 0)) {
-            this.memCache.set(ap.icao.toUpperCase(), {
-              ...hit,
-              runways: applyDisplacedThresholds(ap.icao, hit.runways),
-            });
-          }
-        }),
-      );
+      const [packMap] = await Promise.all([
+        loadAirfieldsPack(),
+        Promise.all(
+          sorted.map(async (ap) => {
+            const hit = await loadCachedSurface(ap.icao);
+            if (hit && (hit.runways.length > 0 || hit.taxiways.length > 0)) {
+              const existing = this.memCache.get(ap.icao.toUpperCase());
+              if (!existing || existing.source !== 'osm-overpass') {
+                this.memCache.set(ap.icao.toUpperCase(), {
+                  ...hit,
+                  runways: applyDisplacedThresholds(ap.icao, hit.runways),
+                });
+              }
+            }
+          }),
+        ),
+      ]);
+
+      for (const [k, packed] of packMap.entries()) {
+        const key = k.toUpperCase();
+        const existing = this.memCache.get(key);
+        const packedTerms = packed.terminals?.length ?? 0;
+        const existTerms = existing?.terminals?.length ?? 0;
+        if (!existing || existing.source !== 'osm-overpass' || packedTerms > existTerms) {
+          const clean: AirfieldSurfaceData = {
+            ...packed,
+            runways: applyDisplacedThresholds(key, packed.runways),
+          };
+          this.memCache.set(key, clean);
+          void saveCachedSurface(key, clean);
+        }
+      }
       this.onUpdated();
     })();
   }
 
   private pumpQueue(): void {
-    while (this.activeWorkers < 2 && this.loadQueue.length > 0) {
+    while (this.activeWorkers < 3 && this.loadQueue.length > 0) {
       this.loadQueue.sort((a, b) => a.priority - b.priority);
       const job = this.loadQueue.shift()!;
       this.queuedKeys.delete(job.key);

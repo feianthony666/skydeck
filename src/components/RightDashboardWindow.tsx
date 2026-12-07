@@ -95,6 +95,7 @@ interface RightDashboardWindowProps {
   onToggleFollow: () => void;
   onToggleIsolate: () => void;
   onToggleFlightTrails: () => void;
+  onOpenCockpit?: () => void;
   onCloseFlight: () => void;
 
   // Multi-select props
@@ -239,6 +240,7 @@ export const RightDashboardWindow: React.FC<RightDashboardWindowProps> = ({
   onToggleFollow,
   onToggleIsolate,
   onToggleFlightTrails,
+  onOpenCockpit,
   onCloseFlight,
   multiSelectFlights,
   selectedFlightIds,
@@ -636,6 +638,7 @@ export const RightDashboardWindow: React.FC<RightDashboardWindowProps> = ({
               onToggleFollow={onToggleFollow}
               onToggleIsolate={onToggleIsolate}
               onToggleFlightTrails={onToggleFlightTrails}
+              onOpenCockpit={onOpenCockpit}
               onSelectAirport={onSelectAirport}
               onClose={onCloseFlight}
             />

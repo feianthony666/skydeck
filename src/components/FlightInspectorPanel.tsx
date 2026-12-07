@@ -3,6 +3,7 @@ import {
   Camera,
   ChevronDown,
   Clock,
+  Compass,
   Crosshair,
   DoorOpen,
   ExternalLink,
@@ -59,6 +60,7 @@ interface FlightInspectorPanelProps {
   onToggleFollow?: () => void;
   onToggleIsolate?: () => void;
   onToggleFlightTrails?: () => void;
+  onOpenCockpit?: () => void;
   onClose: () => void;
   onSelectAirport?: (airport: {icao: string; iata: string; name: string}) => void;
 }
@@ -199,6 +201,7 @@ export const FlightInspectorPanel: React.FC<FlightInspectorPanelProps> = ({
   onToggleFollow,
   onToggleIsolate,
   onToggleFlightTrails,
+  onOpenCockpit,
   onClose,
   onSelectAirport,
 }) => {
@@ -657,8 +660,20 @@ export const FlightInspectorPanel: React.FC<FlightInspectorPanelProps> = ({
           )}
 
           {/* Follow + Isolate + Flight Trails Quick Action Bar */}
-          {(onToggleFollow || onToggleIsolate || onToggleFlightTrails) && (
-            <div className="grid grid-cols-3 gap-1.5 pb-0.5">
+          {(onToggleFollow || onToggleIsolate || onToggleFlightTrails || onOpenCockpit) && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pb-0.5">
+              {onOpenCockpit && (
+                <Button
+                  variant="default"
+                  size="sm"
+                  onClick={onOpenCockpit}
+                  className="w-full justify-center whitespace-nowrap"
+                  title="Enter 3D GeoFS Cockpit View with Cesium & AI enhanced 3D buildings"
+                >
+                  <Compass className="w-3.5 h-3.5 shrink-0" />
+                  <span>Cockpit</span>
+                </Button>
+              )}
               {onToggleFlightTrails && (
                 <Button
                   variant={showFlightTrails ? 'default' : 'outline'}
@@ -668,7 +683,7 @@ export const FlightInspectorPanel: React.FC<FlightInspectorPanelProps> = ({
                   title="Toggle altitude-gradient flight trail polyline for selected aircraft"
                 >
                   <Route className="w-3.5 h-3.5 shrink-0" />
-                  <span>Flight Trails</span>
+                  <span>Trails</span>
                 </Button>
               )}
               {onToggleFollow && (

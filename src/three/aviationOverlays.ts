@@ -277,7 +277,7 @@ export class AviationOverlaysManager {
     });
   }
 
-  public rebuildDayNight(anchorMx: number, anchorMy: number, enabled: boolean) {
+  public rebuildDayNight(anchorMx: number, anchorMy: number, enabled: boolean, isNightTerrain = false) {
     disposeGroupChildren(this.dayNightGroup);
     this.dayNightGroup.visible = enabled;
     if (!enabled) return;
@@ -289,14 +289,15 @@ export class AviationOverlaysManager {
     const nightDir = nightPoleLat < 0 ? -1 : 1; // direction toward night pole in latitude
     const nightPoleMy = latToMy(nightPoleLat);
 
-    // Smooth twilight gradient strips (deg offset from solar terminator toward night)
-    // alpha ramps smoothly 0.0 (day edge) -> 0.07 (civil) -> 0.16 (nautical) -> 0.25 (astro) -> 0.30 (deep night)
+    // Smooth twilight gradient strips (deg offset from solar terminator toward night).
+    // Soften umbra opacity on dark basemap so #242423/#303436 stays true rather than blacking out.
+    const umbraScale = isNightTerrain ? 0.38 : 1.0;
     const bands: Array<{degShift: number; alpha: number}> = [
       {degShift: -5.5, alpha: 0.0},
-      {degShift: -1.5, alpha: 0.055},
-      {degShift: 2.5, alpha: 0.135},
-      {degShift: 7.0, alpha: 0.225},
-      {degShift: 13.0, alpha: 0.285},
+      {degShift: -1.5, alpha: 0.055 * umbraScale},
+      {degShift: 2.5, alpha: 0.135 * umbraScale},
+      {degShift: 7.0, alpha: 0.225 * umbraScale},
+      {degShift: 13.0, alpha: 0.285 * umbraScale},
     ];
 
     const lineVerts: number[] = [];
@@ -375,6 +376,7 @@ export class AviationOverlaysManager {
         void main() {
           if (vAlpha <= 0.004) discard;
           gl_FragColor = vec4(uNightColor, vAlpha);
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
@@ -389,9 +391,9 @@ export class AviationOverlaysManager {
     const lGeo = new THREE.BufferGeometry();
     lGeo.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3));
     const lMat = new THREE.LineBasicMaterial({
-      color: '#F59E0B',
+      color: isNightTerrain ? '#D1C6AE' : '#F59E0B',
       transparent: true,
-      opacity: 0.55,
+      opacity: isNightTerrain ? 0.38 : 0.55,
       depthTest: false,
       depthWrite: false,
     });
@@ -439,9 +441,9 @@ export class AviationOverlaysManager {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(domesticVerts, 3));
       const mat = new THREE.LineBasicMaterial({
-        color: isNightTerrain ? '#38BDF8' : '#0369A1',
+        color: isNightTerrain ? '#BAC4CF' : '#0369A1',
         transparent: true,
-        opacity: isNightTerrain ? 0.56 : 0.62,
+        opacity: isNightTerrain ? 0.34 : 0.62,
         depthTest: false,
         depthWrite: false,
       });
@@ -455,9 +457,9 @@ export class AviationOverlaysManager {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(oceanicVerts, 3));
       const mat = new THREE.LineBasicMaterial({
-        color: isNightTerrain ? '#22D3EE' : '#0284C7',
+        color: isNightTerrain ? '#A8B7C4' : '#0284C7',
         transparent: true,
-        opacity: 0.48,
+        opacity: isNightTerrain ? 0.28 : 0.48,
         depthTest: false,
         depthWrite: false,
       });
@@ -468,7 +470,12 @@ export class AviationOverlaysManager {
     }
   }
 
-  public rebuildOceanicTracks(anchorMx: number, anchorMy: number, enabled: boolean) {
+  public rebuildOceanicTracks(
+    anchorMx: number,
+    anchorMy: number,
+    enabled: boolean,
+    isNightTerrain = false,
+  ) {
     disposeGroupChildren(this.oceanicGroup);
     this.hudOceanicLabels = [];
     this.oceanicGroup.visible = enabled;
@@ -522,7 +529,7 @@ export class AviationOverlaysManager {
       const mat = new THREE.LineBasicMaterial({
         color,
         transparent: true,
-        opacity: 0.9,
+        opacity: isNightTerrain ? 0.5 : 0.9,
         depthTest: false,
         depthWrite: false,
       });
@@ -532,16 +539,16 @@ export class AviationOverlaysManager {
       this.oceanicGroup.add(segs);
     };
 
-    addTrackLayer(westVerts, '#06B6D4');
-    addTrackLayer(eastVerts, '#D946EF');
-    addTrackLayer(bothVerts, '#F59E0B');
+    addTrackLayer(westVerts, isNightTerrain ? '#9DB7C0' : '#06B6D4');
+    addTrackLayer(eastVerts, isNightTerrain ? '#BBA8BE' : '#D946EF');
+    addTrackLayer(bothVerts, isNightTerrain ? '#C7BCA3' : '#F59E0B');
 
     if (nodePositions.length > 0) {
       const pGeo = new THREE.BufferGeometry();
       pGeo.setAttribute('position', new THREE.Float32BufferAttribute(nodePositions, 3));
       const pMat = new THREE.PointsMaterial({
-        color: '#F8FAFC',
-        size: 5,
+        color: isNightTerrain ? '#D1D5DB' : '#F8FAFC',
+        size: isNightTerrain ? 4 : 5,
         sizeAttenuation: false,
         depthTest: false,
         depthWrite: false,
@@ -600,9 +607,9 @@ export class AviationOverlaysManager {
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
         const mat = new THREE.LineBasicMaterial({
-          color: opts.isNightTerrain ? '#60A5FA' : '#1D4ED8',
+          color: opts.isNightTerrain ? '#B2BCC7' : '#1D4ED8',
           transparent: true,
-          opacity: opts.isNightTerrain ? 0.52 : 0.48,
+          opacity: opts.isNightTerrain ? 0.3 : 0.48,
           depthTest: false,
           depthWrite: false,
         });
@@ -639,9 +646,9 @@ export class AviationOverlaysManager {
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
         const mat = new THREE.LineBasicMaterial({
-          color: opts.isNightTerrain ? '#34D399' : '#047857',
+          color: opts.isNightTerrain ? '#ACBDB6' : '#047857',
           transparent: true,
-          opacity: opts.isNightTerrain ? 0.5 : 0.45,
+          opacity: opts.isNightTerrain ? 0.26 : 0.45,
           depthTest: false,
           depthWrite: false,
         });
@@ -782,9 +789,9 @@ export class AviationOverlaysManager {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
       const mat = new THREE.LineBasicMaterial({
-        color: isNightTerrain ? '#FBBF24' : '#B45309',
+        color: isNightTerrain ? '#C9C4B8' : '#B45309',
         transparent: true,
-        opacity: isNightTerrain ? 0.38 : 0.42,
+        opacity: isNightTerrain ? 0.25 : 0.42,
         depthTest: false,
         depthWrite: false,
       });

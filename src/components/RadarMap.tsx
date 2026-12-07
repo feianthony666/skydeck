@@ -31,7 +31,21 @@ import {
   type BasemapVariant,
 } from '../three/gpuTileLayer';
 import {get2DAircraftSpriteAtlas} from '../three/liveryCompositor';
+import {
+  computeMoonDirectionAndPhase,
+  computeSolarDirection,
+  createAtmosphereSkyMaterial,
+} from '../three/msfsEnvironmentEngine';
+import {
+  buildHybridCloudField,
+  computeCloudSunAttenuation,
+  getCachedSatelliteCloudSamples,
+  getVolumetricCloudTexture,
+  sampleGoesSatelliteCloudTileGrid,
+  type PrecipStationCell,
+} from '../three/satelliteCloudSampler';
 import {buildWorld3DAircraft, type WorldAircraftHandle} from '../three/worldAircraftPool';
+import {computeRunwayWind, findNearestMetarWeather} from '../utils/airfieldGeometry';
 import type {
   AirportDisruption,
   AirportMarker,
@@ -790,13 +804,32 @@ interface ProjectedPlaneTag {
   line2: string;
   line3: string;
   logoUrl: string;
-  kind: 'emerg' | 'sel' | 'ladd' | 'mil' | 'std';
+  kind: 'emerg' | 'sel' | 'ladd' | 'mil' | 'pia' | 'std';
 }
 
 interface ProjectedSurfaceLabel extends AirfieldHudLabel {
   id: string;
   x: number;
   y: number;
+}
+
+interface ProjectedRunwayWindBadge {
+  id: string;
+  icao: string;
+  ident: string;
+  lat: number;
+  lon: number;
+  x: number;
+  y: number;
+  windDirDeg: number;
+  windSpeedKts: number;
+  gustKts: number | null;
+  hwKts: number;
+  xwKts: number;
+  crosswindSide: 'L' | 'R' | '';
+  favored: boolean;
+  stationLabel: string;
+  rawWindText: string;
 }
 
 interface TrailHoverSegment {
@@ -834,6 +867,16 @@ const _dummyMatrix = new THREE.Matrix4();
 const _dummyQuat = new THREE.Quaternion();
 const _dummyScale = new THREE.Vector3();
 const _tempColor = new THREE.Color();
+const _sunDir = new THREE.Vector3(0.4, 0.65, -0.5).normalize();
+const _moonDir = new THREE.Vector3(-0.35, 0.5, 0.65).normalize();
+const _keyLightDir = new THREE.Vector3();
+const _colDaySun = new THREE.Color('#FFF7ED');
+const _colDuskSun = new THREE.Color('#FB923C');
+const _colMoonKey = new THREE.Color('#93C5FD');
+const _colDayHorizon = new THREE.Color('#9EC5E6');
+const _colDuskHorizon = new THREE.Color('#C47A5A');
+const _colNightHorizon = new THREE.Color('#131E34');
+const _colOvercastHorizon = new THREE.Color('#7C8798');
 
 function worldAltY(altitudeFt: number, onGround: boolean, zoom: number, mercScale: number, pitchDeg: number): number {
   if (pitchDeg <= 12) return 1.65;
@@ -883,13 +926,16 @@ export const RadarMap: React.FC<RadarMapProps> = ({
   // Zero-jiggle 60Hz direct DOM transform maps for all HUD layers
   const navDomMapRef = useRef<Map<string, HTMLSpanElement>>(new Map());
   const surfaceDomMapRef = useRef<Map<string, HTMLSpanElement>>(new Map());
+  const runwayWindDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const airportDomMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
   const planeDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const activeNavRef = useRef<Array<AviationHudLabel & {x: number; y: number}>>([]);
   const activeSurfRef = useRef<ProjectedSurfaceLabel[]>([]);
+  const activeRunwayWindRef = useRef<ProjectedRunwayWindBadge[]>([]);
   const activeApRef = useRef<ProjectedAirportBadge[]>([]);
   const activePlaneTagsRef = useRef<ProjectedPlaneTag[]>([]);
+  const wxLayersDataRef = useRef<WeatherLayersResponse | null>(null);
   const selectedTrailSegsRef = useRef<TrailHoverSegment[]>([]);
   const hoverPhotoCacheRef = useRef<Map<string, {url: string | null; requestedAt: number}>>(new Map());
   const detailMetaCacheRef = useRef<Map<string, FlightDetail>>(new Map());
@@ -904,6 +950,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
   const [airportBadges, setAirportBadges] = useState<ProjectedAirportBadge[]>([]);
   const [planeTags, setPlaneTags] = useState<ProjectedPlaneTag[]>([]);
   const [surfaceLabels, setSurfaceLabels] = useState<ProjectedSurfaceLabel[]>([]);
+  const [runwayWindBadges, setRunwayWindBadges] = useState<ProjectedRunwayWindBadge[]>([]);
   const [navLabels, setNavLabels] = useState<Array<AviationHudLabel & {x: number; y: number}>>([]);
   const buildingsEnabledRef = useRef<boolean>(Boolean(settings.show3DBuildings));
   buildingsEnabledRef.current = Boolean(settings.show3DBuildings);
@@ -1329,7 +1376,8 @@ export const RadarMap: React.FC<RadarMapProps> = ({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
-    renderer.shadowMap.enabled = false;
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setSize(container.clientWidth || 800, container.clientHeight || 540);
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
@@ -1339,6 +1387,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#cad2d3');
+    const horizonFog = new THREE.FogExp2('#9EC5E6', 0.000018);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -1346,9 +1395,30 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
     const hemi = new THREE.HemisphereLight('#E0F2FE', '#1E293B', 1.0);
     scene.add(hemi);
-    const sun = new THREE.DirectionalLight('#FFF7ED', 1.45);
-    sun.position.set(1.2, 2.2, 0.8);
+    const sun = new THREE.DirectionalLight('#FFF7ED', 1.55);
+    sun.position.set(1200, 2200, 800);
+    sun.castShadow = !isSoftwareGl;
+    sun.shadow.mapSize.set(isSoftwareGl ? 512 : 2048, isSoftwareGl ? 512 : 2048);
+    sun.shadow.camera.near = 20;
+    sun.shadow.camera.far = 14000;
+    sun.shadow.camera.left = -800;
+    sun.shadow.camera.right = 800;
+    sun.shadow.camera.top = 800;
+    sun.shadow.camera.bottom = -800;
+    sun.shadow.bias = -0.0005;
+    sun.shadow.normalBias = 0.025;
+    sun.shadow.radius = 2.5;
     scene.add(sun);
+    scene.add(sun.target);
+
+    // Astronomical Sky & Horizon Dome (Sun + Lunar Phase Moon + Horizon Scattering + Stars)
+    const skyGeo = new THREE.SphereGeometry(420000, 40, 26);
+    const skyMat = createAtmosphereSkyMaterial();
+    const skyDome = new THREE.Mesh(skyGeo, skyMat);
+    skyDome.frustumCulled = false;
+    skyDome.renderOrder = -20;
+    skyDome.visible = false;
+    scene.add(skyDome);
 
     const wInit = container.clientWidth || 800;
     const hInit = container.clientHeight || 540;
@@ -1565,6 +1635,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           // Preserve crisp dark outline from atlas while tinting white aircraft fill cleanly
           vec3 rgb = tex.rgb * mix(vec3(1.0), vFill, step(0.35, tex.r));
           gl_FragColor = vec4(rgb, tex.a);
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
@@ -1611,6 +1682,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         varying vec3 vCol;
         void main() {
           gl_FragColor = vec4(vCol, 0.92);
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
@@ -1640,15 +1712,18 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       }
     >();
 
-    // Instanced 3D METAR Weather Clouds (dense volumetric cumulus decks in 3D World mode)
-    const MAX_CLOUDS = 280;
-    const cloudUnitGeo = new THREE.SphereGeometry(1, 10, 8);
-    cloudUnitGeo.scale(2.5, 0.58, 1.85);
+    // Instanced 3D METAR + Open-Meteo + GOES Satellite Volumetric Clouds
+    const MAX_CLOUDS = 420;
+    const cloudUnitGeo = new THREE.SphereGeometry(1, 12, 8);
+    cloudUnitGeo.scale(2.3, 0.56, 1.75);
     const cloudMat = new THREE.MeshStandardMaterial({
-      color: '#F1F5F9',
+      color: '#FFFFFF',
+      map: getVolumetricCloudTexture(),
       transparent: true,
-      opacity: 0.56,
-      roughness: 0.92,
+      opacity: 0.72,
+      alphaTest: 0.02,
+      roughness: 0.94,
+      metalness: 0.01,
       depthWrite: false,
     });
     const cloudInst = new THREE.InstancedMesh(cloudUnitGeo, cloudMat, MAX_CLOUDS);
@@ -1656,6 +1731,10 @@ export const RadarMap: React.FC<RadarMapProps> = ({
     cloudInst.count = 0;
     cloudInst.renderOrder = 14;
     cloudsRoot.add(cloudInst);
+    let activePrecipStations: PrecipStationCell[] = [];
+    let avgCloudCover01 = 0.25;
+    let lastSatSampleKey = '';
+    let lastSatSampleMs = 0;
 
     // 3D Live Falling Precipitation Rain/Snow Shafts
     const MAX_PRECIP_DROPS = 420;
@@ -2603,40 +2682,45 @@ export const RadarMap: React.FC<RadarMapProps> = ({
     };
 
     const rebuild3DClouds = (anchorMx: number, anchorMy: number, is3D: boolean, camZoom: number) => {
-      if (!is3D || camZoom < 5.5) {
+      if (!is3D || camZoom < 5.0) {
         cloudInst.count = 0;
+        avgCloudCover01 = 0.2;
+        activePrecipStations = [];
         return;
       }
-      let idx = 0;
-      for (const wx of airportsRef.current) {
-        if (idx >= MAX_CLOUDS - 4) break;
-        const hasClouds =
-          (wx.ceilingFt !== null && wx.ceilingFt < 26000) ||
-          /BKN|OVC|SCT|RA|TS|SN|FG/.test(wx.rawMetar || '');
-        if (!hasClouds) continue;
-        const mScale = mercatorScaleAtLat(wx.lat);
-        const ax = (lonToMx(wx.lon) - anchorMx) * MERCATOR_WORLD_M;
-        const az = (latToMy(wx.lat) - anchorMy) * MERCATOR_WORLD_M;
-        const ceilY = worldAltY(wx.ceilingFt ?? 6500, false, camZoom, mScale, 40);
-        const puffs = /OVC|RA|TS/.test(wx.rawMetar || '') ? 4 : 2;
-        const spread = (wx.flightCategory === 'IFR' ? 9500 : 7000) * mScale;
-        const baseRad = Math.max(1200 * mScale, (MERCATOR_WORLD_M / (256 * Math.pow(2, camZoom))) * 18);
+      const cLat = myToLat(camStateRef.current.my);
+      const cLon = mxToLon(camStateRef.current.mx);
+      const satSamples = getCachedSatelliteCloudSamples(cLat, cLon, camZoom);
+      const windGrid = wxLayersDataRef.current?.windGrid ?? [];
+      const effectiveStyle = resolveEffectiveStyle();
+      const field = buildHybridCloudField({
+        anchorMx,
+        anchorMy,
+        centerLat: cLat,
+        centerLon: cLon,
+        camZoom,
+        isNight: effectiveStyle === 'maptiler-dark',
+        maxPuffs: MAX_CLOUDS,
+        metars: airportsRef.current,
+        windGrid,
+        satelliteSamples: satSamples,
+        worldAltYFn: (altFt, onGround, z, mScale) => worldAltY(altFt, onGround, z, mScale, 40),
+      });
+      avgCloudCover01 = field.avgCloudCover;
+      activePrecipStations = field.precipStations;
 
-        for (let p = 0; p < puffs && idx < MAX_CLOUDS; p++) {
-          const ang = (p * 1.9 + wx.lat) % (Math.PI * 2);
-          const off = (p === 0 ? 0.15 : 0.75) * spread;
-          _dummyScale.set(baseRad * (1 + (p % 2) * 0.35), baseRad * 0.75, baseRad);
-          _dummyQuat.identity();
-          _dummyMatrix.compose(
-            _projVec.set(ax + Math.cos(ang) * off, ceilY + p * 180, az + Math.sin(ang) * off),
-            _dummyQuat,
-            _dummyScale,
-          );
-          cloudInst.setMatrixAt(idx++, _dummyMatrix);
-        }
+      for (let idx = 0; idx < field.puffs.length; idx++) {
+        const puff = field.puffs[idx];
+        _dummyScale.set(puff.sx, puff.sy, puff.sz);
+        _dummyQuat.setFromAxisAngle(_projVec.set(0, 1, 0), puff.rotY);
+        _dummyMatrix.compose(_projVec.set(puff.x, puff.y, puff.z), _dummyQuat, _dummyScale);
+        cloudInst.setMatrixAt(idx, _dummyMatrix);
+        _tempColor.set(puff.tintHex);
+        cloudInst.setColorAt(idx, _tempColor);
       }
-      cloudInst.count = idx;
+      cloudInst.count = field.puffs.length;
       cloudInst.instanceMatrix.needsUpdate = true;
+      if (cloudInst.instanceColor) cloudInst.instanceColor.needsUpdate = true;
     };
 
     const tick = () => {
@@ -2740,12 +2824,81 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         isNightTerrain ? '#242423' : '#f2f2ee',
       );
 
-      const {mPerPx, w, h} = syncCameraTransform();
+      const {camDist, mPerPx, centerLat, w, h} = syncCameraTransform();
       tileManager.syncZoomAndTheme(cam.zoom, mPerPx, effectiveStyle);
       const originMx = cam.mx;
       const originMy = cam.my;
+      const centerLon = mxToLon(originMx);
       const is3D = cam.pitchDeg > 10;
       const bounds = getVisibleBoundsApprox(cam, w, h);
+
+      // Update Astronomical Sun & Moon, Horizon Sky Dome, Horizon Fog & PCFSoftShadowMap Frustum
+      const utcNowDate = new Date();
+      const utcHoursNow =
+        utcNowDate.getUTCHours() + utcNowDate.getUTCMinutes() / 60 + utcNowDate.getUTCSeconds() / 3600;
+      computeSolarDirection(centerLat, centerLon, utcHoursNow, _sunDir, utcNowDate);
+      const moonPhaseNow = computeMoonDirectionAndPhase(utcNowDate, centerLat, centerLon, _moonDir);
+      const skyNight = THREE.MathUtils.clamp((-_sunDir.y + 0.06) / 0.22, 0, 1);
+      const twilightWeight = THREE.MathUtils.clamp(1.0 - Math.abs(_sunDir.y - 0.05) / 0.22, 0, 1);
+      const cloudAtten = computeCloudSunAttenuation(avgCloudCover01);
+
+      if (cam.pitchDeg > 12) {
+        skyDome.visible = true;
+        skyDome.position.set(0, 0, 0);
+        skyMat.uniforms.uSunDir.value.copy(_sunDir);
+        skyMat.uniforms.uMoonDir.value.copy(_moonDir);
+        skyMat.uniforms.uMoonPhase.value = moonPhaseNow;
+        skyMat.uniforms.uTime.value = nowMs * 0.001;
+        skyMat.uniforms.uHaze.value = THREE.MathUtils.clamp(0.24 + avgCloudCover01 * 0.35, 0.15, 0.88);
+        skyMat.uniforms.uCloudOvercast.value = avgCloudCover01;
+        skyMat.uniforms.uNightFactor.value = skyNight;
+
+        horizonFog.color
+          .copy(_colDayHorizon)
+          .lerp(_colOvercastHorizon, avgCloudCover01 * 0.55 * (1 - skyNight))
+          .lerp(_colDuskHorizon, twilightWeight * 0.72 * (1 - avgCloudCover01 * 0.45))
+          .lerp(_colNightHorizon, skyNight);
+        const pitchFade = THREE.MathUtils.smoothstep(cam.pitchDeg, 12, 46);
+        horizonFog.density = (0.045 / Math.max(8500, camDist * 2.2)) * pitchFade;
+        scene.fog = horizonFog;
+      } else {
+        skyDome.visible = false;
+        scene.fog = null;
+      }
+
+      const sunRadius = Math.max(1800, camDist * 1.4);
+      const shadowHalfSpan = THREE.MathUtils.clamp(camDist * 0.65, 160, 4200);
+      sun.target.position.set(0, 0, 0);
+      if (skyNight > 0.75) {
+        _keyLightDir.copy(_moonDir);
+        if (_keyLightDir.y < 0.24) _keyLightDir.y = 0.24;
+        _keyLightDir.normalize();
+        sun.position.copy(_keyLightDir).multiplyScalar(sunRadius);
+        sun.color.copy(_colMoonKey);
+        sun.intensity = THREE.MathUtils.lerp(0.45, 0.92, moonPhaseNow) * cloudAtten;
+        sun.castShadow = !isSoftwareGl && is3D && cam.zoom >= 10.5 && _moonDir.y > 0.02;
+      } else {
+        _keyLightDir.copy(_sunDir);
+        if (_keyLightDir.y < 0.18) _keyLightDir.y = 0.18;
+        _keyLightDir.normalize();
+        sun.position.copy(_keyLightDir).multiplyScalar(sunRadius);
+        sun.color.copy(_colDaySun).lerp(_colDuskSun, twilightWeight * 0.78);
+        sun.intensity = THREE.MathUtils.lerp(1.95, 0.85, skyNight) * cloudAtten;
+        sun.castShadow = !isSoftwareGl && is3D && cam.zoom >= 10.5;
+      }
+      if (sun.castShadow) {
+        sun.shadow.camera.left = -shadowHalfSpan;
+        sun.shadow.camera.right = shadowHalfSpan;
+        sun.shadow.camera.top = shadowHalfSpan;
+        sun.shadow.camera.bottom = -shadowHalfSpan;
+        sun.shadow.camera.far = sunRadius * 2.4;
+        sun.shadow.camera.updateProjectionMatrix();
+      }
+      hemi.intensity = THREE.MathUtils.lerp(1.05, 0.52, skyNight) * THREE.MathUtils.lerp(1.0, 0.76, avgCloudCover01);
+      cloudMat.color
+        .set('#FFFFFF')
+        .lerp(_colDuskSun, twilightWeight * 0.48)
+        .lerp(_colMoonKey, skyNight * 0.72);
 
       // Rebase stable world anchor ONLY if camera drifted > 0.04 Mercator units (~1,600km)
       let rebasedAnchor = false;
@@ -2822,7 +2975,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       const zoomBand = Math.floor(cam.zoom / 1.5);
       if (dirtyRef.current.dayNight) {
         dirtyRef.current.dayNight = false;
-        aviationOverlays.rebuildDayNight(worldAnchorRef.mx, worldAnchorRef.my, s.showDayNightLine);
+        aviationOverlays.rebuildDayNight(worldAnchorRef.mx, worldAnchorRef.my, s.showDayNightLine, isNightTerrain);
       }
       if (dirtyTimezones || rebasedAnchor || dirtyRef.current.atc) {
         dirtyTimezones = false;
@@ -2848,6 +3001,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           worldAnchorRef.mx,
           worldAnchorRef.my,
           s.showOceanicTracks,
+          isNightTerrain,
         );
       }
 
@@ -2892,11 +3046,12 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         });
       }
 
-      // Fetch & rebuild Weather Hazard / Wind Barb / Volcanic / PIREP / Lightning / Fog layers
+      // Fetch & rebuild Weather Hazard / Wind Barb / Volcanic / PIREP / Lightning / Fog + 3D Cloud layers
       const wl = s.wxLayers ?? DEFAULT_WX_LAYERS;
       const wantsVectorWx =
         wl.windBarbs || wl.sigwx || wl.airepsPireps || wl.volcanic || wl.lightning || wl.fog;
-      if (wantsVectorWx && !wxLayerFetchInFlight && nowMs - lastWxLayerFetchMs > 1200) {
+      const wantsGridWx = wantsVectorWx || (is3D && cam.zoom >= 5.0);
+      if (wantsGridWx && !wxLayerFetchInFlight && nowMs - lastWxLayerFetchMs > 1400) {
         const wqKey = `${Math.round(bounds.south / 3)}|${Math.round(bounds.north / 3)}|${Math.round(bounds.west / 4)}|${Math.round(bounds.east / 4)}`;
         if (wqKey !== lastWxLayerKey) {
           lastWxLayerKey = wqKey;
@@ -2911,8 +3066,10 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           void apiFetchJson<WeatherLayersResponse>(`/api/weather/layers?${qs.toString()}`)
             .then((res) => {
               if (!disposed && res) {
+                wxLayersDataRef.current = res;
                 aviationOverlays.setWeatherLayers(res);
                 dirtyWxLayers = true;
+                dirtyRef.current.clouds = true;
               }
             })
             .catch(() => {})
@@ -2933,8 +3090,6 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
       // 2) Persistent GPU Airfields Layer (GLUED to worldAnchorRef inside stableAnchorRoot!)
       airfieldsRoot.visible = true;
-      const centerLat = myToLat(cam.my);
-      const centerLon = mxToLon(cam.mx);
       const selApCode = (selectedAirportIcaoRef.current || '').toUpperCase();
 
       if (cam.zoom >= 6.8 && (nowMs - lastAirfieldScanMs > 220 || dirtyRef.current.airfields)) {
@@ -2971,7 +3126,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           const inRange =
             (cam.zoom >= 7.2 && distDeg < 2.6) ||
             (isSelAp && cam.zoom >= 5.8 && distDeg < 4.0);
-          const verTag = `${surf.source}|${surf.taxiways.length}|${surf.runways.length}|${isNightTerrain ? 1 : 0}`;
+          const verTag = `${surf.source}|${surf.runways.length}|${surf.taxiways.length}|${surf.aprons.length}|${surf.terminals?.length ?? 0}|${surf.stands?.length ?? 0}|${surf.holdingPositions?.length ?? 0}|${surf.gates.length}|${isNightTerrain ? 1 : 0}`;
           let rec = builtAirfields.get(surf.icao);
 
           if (inRange) {
@@ -3019,18 +3174,32 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       }
 
       const dprLights = isSoftwareGl ? 1 : Math.min(1.5, window.devicePixelRatio || 1);
+      const nowSec = nowMs * 0.001;
       for (let ai = 0; ai < visibleAirfieldRecs.length; ai++) {
         const rec = visibleAirfieldRecs[ai];
         rec.handle.set3DMode(is3D);
         rec.handle.setZoom(cam.zoom);
+        const nearestMetar = findNearestMetarWeather(
+          rec.handle.icao,
+          rec.handle.lat,
+          rec.handle.lon,
+          airportsRef.current,
+          180,
+        );
+        if (nearestMetar) {
+          rec.handle.setWind(nearestMetar.weather.windDirDeg, nearestMetar.weather.windSpeedKts);
+        } else {
+          rec.handle.setWind(null, 0);
+        }
+        rec.handle.tickAnimation(nowSec);
         if (rec.handle.lightMat) {
           rec.handle.lightMat.uniforms.uZoom.value = cam.zoom;
-          rec.handle.lightMat.uniforms.uTime.value = nowMs / 1000;
+          rec.handle.lightMat.uniforms.uTime.value = nowSec;
           rec.handle.lightMat.uniforms.uPixelRatio.value = dprLights;
         }
       }
 
-      // Optional 3D Buildings Layer (OSM Overpass primary + Cesium Ion fallback, anchored to worldAnchorRef)
+      // Optional 3D Buildings Layer (OSM Overpass primary + Cesium Ion fixed ECEF->ENU + AI night glow)
       buildingsManager.update({
         enabled: buildingsEnabledRef.current,
         is3D,
@@ -3039,9 +3208,10 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         centerLon,
         originMx: worldAnchorRef.mx,
         originMy: worldAnchorRef.my,
+        nightFactor: isNightTerrain ? 0.92 : 0.0,
       });
 
-      // 3) Rebuild Hazards / Trails / 3D Clouds ONLY on real data change or large zoom bracket shift (ZERO pan churn!)
+      // 3) Rebuild Hazards / Trails / Satellite+METAR 3D Clouds
       const hazardKey = `${worldAnchorRef.mx.toFixed(3)}|${worldAnchorRef.my.toFixed(3)}|${is3D}|${zoomBand}`;
       if (dirtyRef.current.hazards || hazardKey !== lastHazardKey) {
         dirtyRef.current.hazards = false;
@@ -3056,6 +3226,17 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         rebuildTrails(worldAnchorRef.mx, worldAnchorRef.my, is3D, cam.zoom, bounds);
       }
 
+      if (is3D && cam.zoom >= 5.0 && nowMs - lastSatSampleMs > 10000) {
+        const satKey = `${Math.round(centerLat / 3)}|${Math.round(centerLon / 4)}|${Math.round(cam.zoom)}`;
+        if (satKey !== lastSatSampleKey) {
+          lastSatSampleKey = satKey;
+          lastSatSampleMs = nowMs;
+          void sampleGoesSatelliteCloudTileGrid(centerLat, centerLon, cam.zoom).then((samples) => {
+            if (!disposed && samples.length > 0) dirtyRef.current.clouds = true;
+          });
+        }
+      }
+
       const cloudKey = `${worldAnchorRef.mx.toFixed(3)}|${worldAnchorRef.my.toFixed(3)}|${is3D}|${zoomBand}`;
       if (dirtyRef.current.clouds || cloudKey !== lastCloudKey) {
         dirtyRef.current.clouds = false;
@@ -3063,26 +3244,26 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         rebuild3DClouds(worldAnchorRef.mx, worldAnchorRef.my, is3D, cam.zoom);
       }
 
-      // Live 3D Falling Precipitation Streaks beneath stormy/rainy METAR stations
-      if (is3D && cam.zoom >= 5.5) {
+      // Live 3D Falling Precipitation Streaks beneath stormy/rainy METAR & Open-Meteo stations
+      if (is3D && cam.zoom >= 5.0 && activePrecipStations.length > 0) {
         let pIdx = 0;
-        const tFall = (nowMs * 0.001) % 1;
-        for (const wx of airportsRef.current) {
+        const tFall = nowSec % 1;
+        for (const ps of activePrecipStations) {
           if (pIdx >= MAX_PRECIP_DROPS) break;
-          if (!/RA|TS|SH|SN|DZ/.test(wx.rawMetar || '')) continue;
-          const mScale = mercatorScaleAtLat(wx.lat);
-          const ax = (lonToMx(wx.lon) - originMx) * MERCATOR_WORLD_M;
-          const az = (latToMy(wx.lat) - originMy) * MERCATOR_WORLD_M;
-          const ceilY = worldAltY(wx.ceilingFt ?? 4500, false, cam.zoom, mScale, 40);
-          const radius = 5500 * mScale;
-          for (let d = 0; d < 18 && pIdx < MAX_PRECIP_DROPS; d++) {
-            const ang = d * 2.399 + wx.lat * 10;
+          const mScale = mercatorScaleAtLat(ps.lat);
+          const ax = (lonToMx(ps.lon) - originMx) * MERCATOR_WORLD_M;
+          const az = (latToMy(ps.lat) - originMy) * MERCATOR_WORLD_M;
+          const ceilY = worldAltY(ps.ceilingFt, false, cam.zoom, mScale, 40);
+          const radius = (ps.kind === 'storm' ? 7500 : 5500) * mScale;
+          const dropsPerCell = ps.kind === 'storm' ? 22 : 14;
+          for (let d = 0; d < dropsPerCell && pIdx < MAX_PRECIP_DROPS; d++) {
+            const ang = d * 2.399 + ps.lat * 10;
             const rr = ((d * 0.37) % 1) * radius;
             const dx = ax + Math.cos(ang) * rr;
             const dz = az + Math.sin(ang) * rr;
             const phase = (tFall + d * 0.13) % 1;
             const yTop = ceilY * (1 - phase);
-            const yBot = Math.max(0, yTop - Math.max(120, ceilY * 0.16));
+            const yBot = Math.max(0, yTop - Math.max(120, ceilY * (ps.kind === 'snow' ? 0.08 : 0.16)));
             const off = pIdx * 6;
             precipPos[off] = dx;
             precipPos[off + 1] = yTop;
@@ -3281,11 +3462,13 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           used3DCount++;
           seen3D.add(f.id);
           const expectedStylePrefix = useAirnavYellow ? 'airnav|' : 'livery|';
+          const gearTag = `|g${f.onGround || f.altitudeFt < 2400 ? 1 : 0}|`;
           let rec = world3DPool.get(f.id);
           if (
             !rec ||
             !rec.handle.modelKey.startsWith(expectedStylePrefix) ||
             !rec.handle.modelKey.includes(`|${modelClass}|`) ||
+            !rec.handle.modelKey.includes(gearTag) ||
             (isSelected || Boolean(emerg)) !== Boolean(rec.handle.beaconMesh)
           ) {
             if (rec) {
@@ -3305,8 +3488,9 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           const s3 = desiredWorldLen / 6.0;
           hitRadiusPx = Math.max(20, Math.min(84, (desiredWorldLen * 0.55) / Math.max(0.05, mPerPx)));
 
+          const flushWy = f.onGround ? Math.max(1.2, -rec.handle.groundContactOffsetY * s3) : wy;
           rec.handle.group.visible = true;
-          rec.handle.group.position.set(wx, wy, wz);
+          rec.handle.group.position.set(wx, flushWy, wz);
           rec.handle.group.scale.setScalar(s3);
           rec.handle.group.rotation.y = -THREE.MathUtils.degToRad(nextTrack);
           rec.handle.bodyGroup.rotation.x = f.onGround
@@ -3315,6 +3499,10 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           rec.handle.bodyGroup.rotation.z = -entry.bankRad;
           if (rec.handle.rotor) {
             rec.handle.rotor.rotation.y += dt * 16;
+          }
+          if (rec.handle.strobeLights) {
+            const cycle = (((nowMs * 0.001) + (f.id.charCodeAt(0) % 7) * 0.13) % 1.15);
+            rec.handle.strobeLights.visible = cycle < 0.08 || (cycle > 0.16 && cycle < 0.24);
           }
 
           const showStem = !f.onGround && wy > 12 && (isSelected || Boolean(emerg) || cam.zoom >= 10.2);
@@ -3337,16 +3525,22 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           instMetaAttr.setXYZW(inst2DCount, rotRad, worldSize, cellIdx, 0);
 
           const iconFill = emerg
-            ? '#EF4444'
+            ? isNightTerrain
+              ? '#FF3B30'
+              : '#EF4444'
             : isSelected
-              ? '#F59E0B'
+              ? isNightTerrain
+                ? '#FF9F0A'
+                : '#F59E0B'
               : dbMeta?.kind === 'LADD'
                 ? '#C084FC'
                 : dbMeta?.kind === 'MIL'
-                  ? '#34D399'
+                  ? '#10B981'
                   : dbMeta?.kind === 'PIA'
                     ? '#22D3EE'
-                    : '#F9D949';
+                    : isNightTerrain
+                      ? '#FFE135'
+                      : '#F9D949';
           _tempColor.set(iconFill);
           instColorAttr.setXYZ(inst2DCount, _tempColor.r, _tempColor.g, _tempColor.b);
           inst2DCount++;
@@ -3369,7 +3563,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
             nextHits.push({x: sx, y: sy, r: hitRadiusPx, flight: f});
 
             if (shouldSyncHud && candidateTags.length < 180) {
-              const allowLowZoomTag = cam.zoom >= 5.5 || isSelected || Boolean(emerg);
+              const allowLowZoomTag = cam.zoom >= 3.2 || isSelected || Boolean(emerg);
               const allowGroundLbl = plOpts.showOnGround || isSelected || Boolean(emerg);
               if (
                 allowLowZoomTag &&
@@ -3450,7 +3644,17 @@ export const RadarMap: React.FC<RadarMapProps> = ({
                   line2,
                   line3,
                   logoUrl: showLogo ? getFr24OperatorLogoUrl(f.airlineIcao) : '',
-                  kind: emerg ? 'emerg' : isSelected ? 'sel' : dbMeta?.kind === 'LADD' ? 'ladd' : dbMeta?.kind === 'MIL' ? 'mil' : 'std',
+                  kind: emerg
+                    ? 'emerg'
+                    : isSelected
+                      ? 'sel'
+                      : dbMeta?.kind === 'LADD'
+                        ? 'ladd'
+                        : dbMeta?.kind === 'MIL'
+                          ? 'mil'
+                          : dbMeta?.kind === 'PIA'
+                            ? 'pia'
+                            : 'std',
                   priority: emerg ? 4 : isSelected ? 3 : f.onGround ? 0 : 1,
                   estW: Math.max(58, maxChars * 6.4 + (showLogo && f.airlineIcao ? 22 : 12)),
                   estH: linesCount * 13 + 8,
@@ -3534,6 +3738,15 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           lbl.lat,
           lbl.lon,
           is3D && lbl.kind === 'terminal' ? 16 : 1,
+          ' translate(-50%, -50%)',
+        );
+      }
+      for (const rw of activeRunwayWindRef.current) {
+        projectDom(
+          runwayWindDomMapRef.current.get(rw.id),
+          rw.lat,
+          rw.lon,
+          2,
           ' translate(-50%, -50%)',
         );
       }
@@ -3632,33 +3845,48 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           setAirportBadges(slicedAps);
         }
 
-        // Project Taxiway, Apron, Terminal & Close-Up Gate Labels (Zoom >= 13.8 only, max 16)
+        // Project Taxiway, Apron, Terminal & Close-Up Gate Labels (Zoom >= 13.4, balanced slots with spacing culling)
         const nextSurfLabels: ProjectedSurfaceLabel[] = [];
-        if (cam.zoom >= 13.8) {
+        if (cam.zoom >= 13.4) {
+          const surfCells = new Set<string>();
+          let termApronCount = 0;
+          let gateCount = 0;
+          let twyCount = 0;
+          const tryPushSurf = (lbl: AirfieldHudLabel, icao: string, yW: number) => {
+            const lx = (lonToMx(lbl.lon) - originMx) * MERCATOR_WORLD_M;
+            const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
+            _projVec.set(lx, yW, lz).project(camera);
+            if (_projVec.z < -1 || _projVec.z > 1) return false;
+            const sx = (_projVec.x * 0.5 + 0.5) * w;
+            const sy = (-_projVec.y * 0.5 + 0.5) * h;
+            if (sx < 14 || sy < 14 || sx > w - 14 || sy > h - 14) return false;
+            const cell = `${lbl.kind}|${Math.round(sx / 68)}|${Math.round(sy / 26)}`;
+            if (surfCells.has(cell)) return false;
+            surfCells.add(cell);
+            nextSurfLabels.push({
+              ...lbl,
+              id: `${icao}-${lbl.kind}-${lbl.text}-${nextSurfLabels.length}`,
+              x: sx,
+              y: sy,
+            });
+            return true;
+          };
+
           for (const rec of visibleAirfieldRecs) {
-            if (nextSurfLabels.length >= 16) break;
+            if (nextSurfLabels.length >= 20) break;
             for (const lbl of rec.handle.apronLabels) {
-              if (lbl.kind === 'gate' && cam.zoom < 16.0) continue;
-              if (nextSurfLabels.length >= 16) break;
-              const lx = (lonToMx(lbl.lon) - originMx) * MERCATOR_WORLD_M;
-              const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
-              _projVec.set(lx, is3D && lbl.kind === 'terminal' ? 16 : 1, lz).project(camera);
-              if (_projVec.z < -1 || _projVec.z > 1) continue;
-              const sx = (_projVec.x * 0.5 + 0.5) * w;
-              const sy = (-_projVec.y * 0.5 + 0.5) * h;
-              if (sx < 10 || sy < 10 || sx > w - 10 || sy > h - 10) continue;
-              nextSurfLabels.push({...lbl, id: `${rec.handle.icao}-${lbl.kind}-${lbl.text}-${nextSurfLabels.length}`, x: sx, y: sy});
+              if (nextSurfLabels.length >= 20) break;
+              if (lbl.kind === 'gate') {
+                if (cam.zoom < 15.8 || gateCount >= 6) continue;
+                if (tryPushSurf(lbl, rec.handle.icao, 1)) gateCount++;
+              } else {
+                if (termApronCount >= 6) continue;
+                if (tryPushSurf(lbl, rec.handle.icao, is3D && lbl.kind === 'terminal' ? 16 : 1)) termApronCount++;
+              }
             }
             for (const lbl of rec.handle.taxiwayLabels) {
-              if (nextSurfLabels.length >= 16) break;
-              const lx = (lonToMx(lbl.lon) - originMx) * MERCATOR_WORLD_M;
-              const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
-              _projVec.set(lx, 1, lz).project(camera);
-              if (_projVec.z < -1 || _projVec.z > 1) continue;
-              const sx = (_projVec.x * 0.5 + 0.5) * w;
-              const sy = (-_projVec.y * 0.5 + 0.5) * h;
-              if (sx < 10 || sy < 10 || sx > w - 10 || sy > h - 10) continue;
-              nextSurfLabels.push({...lbl, id: `${rec.handle.icao}-twy-${lbl.text}-${nextSurfLabels.length}`, x: sx, y: sy});
+              if (nextSurfLabels.length >= 20 || twyCount >= 8) break;
+              if (tryPushSurf(lbl, rec.handle.icao, 1)) twyCount++;
             }
           }
         }
@@ -3668,6 +3896,72 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           lastSurfSig = surfSig;
           setSurfaceLabels(nextSurfLabels);
         }
+
+        // Project Nearest-METAR Wind Markers on Visible Runway Ends (Zoom >= 12.6)
+        const nextRwyWinds: ProjectedRunwayWindBadge[] = [];
+        if (cam.zoom >= 12.6) {
+          const rwCells = new Set<string>();
+          for (const rec of visibleAirfieldRecs) {
+            if (nextRwyWinds.length >= 20) break;
+            if (!rec.handle.runwayEndMarkers || rec.handle.runwayEndMarkers.length === 0) continue;
+            const nearest = findNearestMetarWeather(
+              rec.handle.icao,
+              rec.handle.lat,
+              rec.handle.lon,
+              airportsRef.current,
+              180,
+            );
+            if (!nearest) continue;
+            const computed = rec.handle.runwayEndMarkers.map((end) => ({
+              end,
+              wind: computeRunwayWind(end.headingDeg, nearest),
+            }));
+            let bestHw = -999;
+            for (const c of computed) {
+              if (c.wind && c.wind.headwindKts > bestHw) bestHw = c.wind.headwindKts;
+            }
+            for (const c of computed) {
+              if (nextRwyWinds.length >= 20) break;
+              const rw = c.wind;
+              if (!rw) continue;
+              const lx = (lonToMx(c.end.lon) - originMx) * MERCATOR_WORLD_M;
+              const lz = (latToMy(c.end.lat) - originMy) * MERCATOR_WORLD_M;
+              _projVec.set(lx, 2, lz).project(camera);
+              if (_projVec.z < -1 || _projVec.z > 1) continue;
+              const sx = (_projVec.x * 0.5 + 0.5) * w;
+              const sy = (-_projVec.y * 0.5 + 0.5) * h;
+              if (sx < 18 || sy < 18 || sx > w - 18 || sy > h - 18) continue;
+              const cell = `${Math.round(sx / 88)}|${Math.round(sy / 38)}`;
+              if (rwCells.has(cell)) continue;
+              rwCells.add(cell);
+              const favored = !rw.isCalm && !rw.isVariable && rw.headwindKts >= 2 && rw.headwindKts >= bestHw - 1;
+              nextRwyWinds.push({
+                id: `${rec.handle.icao}-rw-${c.end.ident}-${nextRwyWinds.length}`,
+                icao: rec.handle.icao,
+                ident: c.end.ident,
+                lat: c.end.lat,
+                lon: c.end.lon,
+                x: sx,
+                y: sy,
+                windDirDeg: rw.windDirDeg ?? 0,
+                windSpeedKts: rw.windSpeedKts,
+                gustKts: rw.windGustKts,
+                hwKts: rw.headwindKts,
+                xwKts: rw.crosswindKts,
+                crosswindSide: rw.crosswindSide === 'CALM' ? '' : rw.crosswindSide,
+                favored,
+                stationLabel: rw.isExactStation ? rw.stationIcao : `${rw.stationIcao} (${rw.distanceNm}nm)`,
+                rawWindText: rw.shortLabel,
+              });
+            }
+          }
+        }
+        activeRunwayWindRef.current = nextRwyWinds;
+        setRunwayWindBadges((prev) => {
+          const nextSig = nextRwyWinds.map((r) => `${r.id}:${r.rawWindText}:${r.favored ? 1 : 0}`).join('|');
+          const prevSig = prev.map((r) => `${r.id}:${r.rawWindText}:${r.favored ? 1 : 0}`).join('|');
+          return nextSig === prevSig ? prev : nextRwyWinds;
+        });
 
         // Project collision-culled TimeZone, ATC FIR, Oceanic Track, Airway, Waypoint & WX HUD labels
         const rawNav = aviationOverlays.getHudLabels({
@@ -3769,6 +4063,9 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       groundShadowMat.dispose();
       cloudUnitGeo.dispose();
       cloudMat.dispose();
+      skyGeo.dispose();
+      skyMat.dispose();
+      sun.shadow.map?.dispose();
       renderer.dispose();
       if (canvasEl.parentNode === container) {
         container.removeChild(canvasEl);
@@ -3805,27 +4102,53 @@ export const RadarMap: React.FC<RadarMapProps> = ({
                 transform: `translate3d(${lbl.x.toFixed(1)}px, ${lbl.y.toFixed(1)}px, 0) translate(-50%, -50%)`,
               }}
               className={`absolute left-0 top-0 rounded px-1 py-0.5 font-mono font-semibold whitespace-nowrap will-change-transform ${
-                lbl.kind === 'timezone'
-                  ? 'text-[9px] tracking-tight bg-amber-950/75 text-amber-200 border border-amber-400/40'
-                  : lbl.kind === 'fir' || lbl.kind === 'oceanic-fir'
-                    ? 'text-[9.5px] tracking-wider bg-slate-900/65 text-sky-200 border border-sky-400/35'
-                    : lbl.kind === 'nat'
-                      ? lbl.direction === 'east'
-                        ? 'text-[9.5px] bg-fuchsia-950/85 text-fuchsia-200 border border-fuchsia-400/50'
-                        : 'text-[9.5px] bg-cyan-950/85 text-cyan-200 border border-cyan-400/50'
-                      : lbl.kind === 'airway-hi'
-                        ? 'text-[8.5px] bg-blue-950/75 text-blue-200 border border-blue-400/40'
-                        : lbl.kind === 'airway-lo'
-                          ? 'text-[8.5px] bg-emerald-950/75 text-emerald-200 border border-emerald-400/40'
-                          : lbl.kind === 'wx-volc'
-                            ? 'text-[8.5px] bg-orange-950/85 text-orange-200 border border-orange-400/60'
-                            : lbl.kind === 'wx-ltg'
-                              ? 'text-[8.5px] bg-yellow-950/85 text-yellow-200 border border-yellow-400/50'
-                              : lbl.kind === 'wx-fog'
-                                ? 'text-[8.5px] bg-slate-800/85 text-slate-200 border border-slate-400/50'
-                                : lbl.kind === 'wx-pirep'
-                                  ? 'text-[8.5px] bg-sky-950/85 text-sky-200 border border-sky-400/50'
-                                  : 'text-[8.5px] bg-white/80 dark:bg-slate-900/80 text-blue-900 dark:text-sky-200 border border-blue-500/30 translate-y-3'
+                (() => {
+                  const isDarkMap =
+                    settings.basemapStyle === 'maptiler-dark' ||
+                    (settings.basemapStyle === 'auto' && theme === 'dark');
+                  if (isDarkMap) {
+                    return lbl.kind === 'timezone'
+                      ? 'text-[9px] tracking-tight bg-zinc-800/70 text-stone-300 border border-stone-400/25'
+                      : lbl.kind === 'fir' || lbl.kind === 'oceanic-fir'
+                        ? 'text-[9.5px] tracking-wider bg-zinc-900/60 text-slate-300 border border-slate-400/25'
+                        : lbl.kind === 'nat'
+                          ? lbl.direction === 'east'
+                            ? 'text-[9.5px] bg-zinc-900/70 text-stone-200 border border-stone-400/30'
+                            : 'text-[9.5px] bg-zinc-900/70 text-slate-200 border border-slate-400/30'
+                          : lbl.kind === 'airway-hi' || lbl.kind === 'airway-lo'
+                            ? 'text-[8.5px] bg-zinc-900/65 text-zinc-300 border border-zinc-400/25'
+                            : lbl.kind === 'wx-volc'
+                              ? 'text-[8.5px] bg-orange-950/75 text-orange-200 border border-orange-300/40'
+                              : lbl.kind === 'wx-ltg'
+                                ? 'text-[8.5px] bg-yellow-950/75 text-yellow-200 border border-yellow-300/40'
+                                : lbl.kind === 'wx-fog'
+                                  ? 'text-[8.5px] bg-zinc-800/80 text-zinc-200 border border-zinc-400/35'
+                                  : lbl.kind === 'wx-pirep'
+                                    ? 'text-[8.5px] bg-zinc-800/80 text-slate-200 border border-slate-400/35'
+                                    : 'text-[8.5px] bg-zinc-900/70 text-slate-300 border border-slate-400/25 translate-y-3';
+                  }
+                  return lbl.kind === 'timezone'
+                    ? 'text-[9px] tracking-tight bg-amber-950/75 text-amber-200 border border-amber-400/40'
+                    : lbl.kind === 'fir' || lbl.kind === 'oceanic-fir'
+                      ? 'text-[9.5px] tracking-wider bg-slate-900/65 text-sky-200 border border-sky-400/35'
+                      : lbl.kind === 'nat'
+                        ? lbl.direction === 'east'
+                          ? 'text-[9.5px] bg-fuchsia-950/85 text-fuchsia-200 border border-fuchsia-400/50'
+                          : 'text-[9.5px] bg-cyan-950/85 text-cyan-200 border border-cyan-400/50'
+                        : lbl.kind === 'airway-hi'
+                          ? 'text-[8.5px] bg-blue-950/75 text-blue-200 border border-blue-400/40'
+                          : lbl.kind === 'airway-lo'
+                            ? 'text-[8.5px] bg-emerald-950/75 text-emerald-200 border border-emerald-400/40'
+                            : lbl.kind === 'wx-volc'
+                              ? 'text-[8.5px] bg-orange-950/85 text-orange-200 border border-orange-400/60'
+                              : lbl.kind === 'wx-ltg'
+                                ? 'text-[8.5px] bg-yellow-950/85 text-yellow-200 border border-yellow-400/50'
+                                : lbl.kind === 'wx-fog'
+                                  ? 'text-[8.5px] bg-slate-800/85 text-slate-200 border border-slate-400/50'
+                                  : lbl.kind === 'wx-pirep'
+                                    ? 'text-[8.5px] bg-sky-950/85 text-sky-200 border border-sky-400/50'
+                                    : 'text-[8.5px] bg-white/80 dark:bg-slate-900/80 text-blue-900 dark:text-sky-200 border border-blue-500/30 translate-y-3';
+                })()
               }`}
             >
               {lbl.text}
@@ -3910,15 +4233,35 @@ export const RadarMap: React.FC<RadarMapProps> = ({
             }}
             style={{transform: `translate3d(${tag.x.toFixed(1)}px, ${tag.y.toFixed(1)}px, 0)`}}
             className={`absolute left-0 top-0 rounded-md px-1.5 py-0.5 font-mono text-[9.5px] leading-tight font-bold whitespace-nowrap border shadow-xs will-change-transform ${
-              tag.kind === 'emerg'
-                ? 'bg-red-600 text-white border-white'
-                : tag.kind === 'sel'
-                  ? 'bg-amber-400 text-[#0B101B] border-white'
-                  : tag.kind === 'ladd'
-                    ? 'bg-purple-700 text-white border-purple-300'
-                    : tag.kind === 'mil'
-                      ? 'bg-emerald-800 text-white border-emerald-300'
-                      : 'bg-[#F9D949] text-[#13233a] border-[#13233a]/40'
+              (() => {
+                const isDarkMap =
+                  settings.basemapStyle === 'maptiler-dark' ||
+                  (settings.basemapStyle === 'auto' && theme === 'dark');
+                if (isDarkMap) {
+                  return tag.kind === 'emerg'
+                    ? 'bg-[#FF2D20] text-white border-rose-200/90 shadow-[0_0_12px_rgba(255,45,32,0.72)]'
+                    : tag.kind === 'sel'
+                      ? 'bg-[#FF9F0A] text-[#070B12] border-[#FFF3C4] shadow-[0_0_14px_rgba(255,159,10,0.72)]'
+                      : tag.kind === 'ladd'
+                        ? 'bg-[#A855F7] text-white border-purple-200/90 shadow-[0_0_10px_rgba(168,85,247,0.55)]'
+                        : tag.kind === 'mil'
+                          ? 'bg-[#10B981] text-[#031F14] border-emerald-200/90 shadow-[0_0_10px_rgba(16,185,129,0.55)]'
+                          : tag.kind === 'pia'
+                            ? 'bg-[#06B6D4] text-[#041B24] border-cyan-200/90 shadow-[0_0_10px_rgba(6,182,212,0.55)]'
+                            : 'bg-[#FFE135] text-[#090D16] border-[#FFF59D]/90 shadow-[0_0_10px_rgba(255,225,53,0.42)]';
+                }
+                return tag.kind === 'emerg'
+                  ? 'bg-red-600 text-white border-white'
+                  : tag.kind === 'sel'
+                    ? 'bg-amber-400 text-[#0B101B] border-white'
+                    : tag.kind === 'ladd'
+                      ? 'bg-purple-700 text-white border-purple-300'
+                      : tag.kind === 'mil'
+                        ? 'bg-emerald-800 text-white border-emerald-300'
+                        : tag.kind === 'pia'
+                          ? 'bg-cyan-500 text-[#041B24] border-cyan-200'
+                          : 'bg-[#F9D949] text-[#13233a] border-[#13233a]/40';
+              })()
             }`}
           >
             <div className="flex items-center gap-1">

@@ -1,4 +1,5 @@
 import {AIRPORT_CATALOG} from '../data/aviationCatalog';
+import {loadAirfieldsPack} from './airfieldsPackClient';
 import {loadNavCache, saveNavCache} from './offlineStore';
 import type {
   AircraftPhoto,
@@ -380,18 +381,27 @@ async function fetchJsonViaCorsRelay<T>(targetUrl: string, timeoutMs = 8000): Pr
   });
 }
 
-async function fetchStaticSnapshotFlights(): Promise<LiveFlight[]> {
+async function fetchStaticSnapshotFlights(maxAgeSec = 1800): Promise<LiveFlight[]> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const filterFresh = (list: LiveFlight[]) =>
+    list.filter((f) => f.lastContactEpoch > 0 && nowSec - f.lastContactEpoch <= maxAgeSec);
+
   if (cachedStaticSnapshot && Date.now() - cachedStaticSnapshot.ts < 300000) {
-    return cachedStaticSnapshot.flights;
+    return filterFresh(cachedStaticSnapshot.flights);
   }
   if (!staticSnapshotPromise) {
     staticSnapshotPromise = fetch('./flights/latest.json', {signal: AbortSignal.timeout(6000)})
       .then(async (res) => {
         if (!res.ok) return null;
-        const json = (await res.json()) as {flights?: LiveFlight[]};
+        const json = (await res.json()) as {flights?: LiveFlight[]; fetchedAt?: number};
+        if (json.fetchedAt && Date.now() - json.fetchedAt > maxAgeSec * 1000) {
+          return null;
+        }
         if (Array.isArray(json.flights) && json.flights.length > 0) {
-          cachedStaticSnapshot = {ts: Date.now(), flights: json.flights};
-          return json.flights;
+          const fresh = filterFresh(json.flights);
+          if (fresh.length === 0) return null;
+          cachedStaticSnapshot = {ts: Date.now(), flights: fresh};
+          return fresh;
         }
         return null;
       })
@@ -459,7 +469,8 @@ function parseFr24Feed(raw: Record<string, unknown>): LiveFlight[] {
 
     const aircraftType = String((hasRadarPrefix ? arr[8] : arr[7]) ?? 'A320').toUpperCase();
     const registration = String((hasRadarPrefix ? arr[9] : arr[8]) ?? '');
-    const ts = Number(hasRadarPrefix ? arr[10] : arr[9]) || nowSec;
+    const rawTs = Number(hasRadarPrefix ? arr[10] : arr[9]);
+    const ts = Number.isFinite(rawTs) && rawTs > 1_000_000_000 && rawTs <= nowSec + 180 ? rawTs : nowSec;
     const origin = String((hasRadarPrefix ? arr[11] : arr[10]) ?? '');
     const destination = String((hasRadarPrefix ? arr[12] : arr[11]) ?? '');
     const flightNumber = String((hasRadarPrefix ? arr[13] : arr[12]) ?? '');
@@ -962,7 +973,7 @@ async function fetchDirectFlights(params: URLSearchParams): Promise<FlightsRespo
     // 3. FR24 Enriched Feed (via Worker or non-worker CORS Relays; always kept active for China even in Strict Wi-Fi / No-Worker Mode)
     const fr24Promise = (async (): Promise<LiveFlight[]> => {
       const makeFr24Url = (bMinLat: number, bMaxLat: number, bMinLon: number, bMaxLon: number) =>
-        `https://data-cloud.flightradar24.com/zones/fcgi/feed.js?bounds=${bMaxLat.toFixed(3)},${bMinLat.toFixed(3)},${bMinLon.toFixed(3)},${bMaxLon.toFixed(3)}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=1&air=1&vehicles=0&estimated=1&maxage=14400&gliders=1&stats=1`;
+        `https://data-cloud.flightradar24.com/zones/fcgi/feed.js?bounds=${bMaxLat.toFixed(3)},${bMinLat.toFixed(3)},${bMinLon.toFixed(3)},${bMaxLon.toFixed(3)}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=1&air=1&vehicles=0&estimated=0&maxage=300&gliders=1&stats=1`;
 
       const overlapsChina = isGlobal || (lamax >= 15 && lamin <= 56 && lomax >= 70 && lomin <= 140);
       const frOut: LiveFlight[] = [];
@@ -1104,8 +1115,16 @@ async function fetchDirectFlights(params: URLSearchParams): Promise<FlightsRespo
       }
     }
 
+    const nowEpochSec = Math.floor(Date.now() / 1000);
     const flights = Array.from(mergedMap.values())
-      .filter((f) => f.lat >= lamin - 1.5 && f.lat <= lamax + 1.5 && f.lon >= lomin - 1.5 && f.lon <= lomax + 1.5)
+      .filter(
+        (f) =>
+          f.lat >= lamin - 1.5 &&
+          f.lat <= lamax + 1.5 &&
+          f.lon >= lomin - 1.5 &&
+          f.lon <= lomax + 1.5 &&
+          (f.lastContactEpoch <= 0 || nowEpochSec - f.lastContactEpoch <= 900),
+      )
       .sort((a, b) => {
         const aEmerg = a.squawk === '7700' || a.squawk === '7600' || a.squawk === '7500' ? 1 : 0;
         const bEmerg = b.squawk === '7700' || b.squawk === '7600' || b.squawk === '7500' ? 1 : 0;
@@ -1720,6 +1739,17 @@ async function fetchDirectSurface(params: URLSearchParams): Promise<AirfieldSurf
   if (inflight) return inflight;
 
   const workPromise = (async (): Promise<AirfieldSurfaceData> => {
+    const packMap = await loadAirfieldsPack();
+    const packed = icao ? packMap.get(icao.toUpperCase()) : undefined;
+    if (packed && packed.source === 'osm-overpass') {
+      const normalized: AirfieldSurfaceData = {
+        ...packed,
+        runways: applyDisplacedThresholds(icao, packed.runways),
+      };
+      browserSurfaceCache.set(cacheKey, {ts: Date.now(), data: normalized});
+      return normalized;
+    }
+
     const idbSurface = await loadNavCache<AirfieldSurfaceData>(`surface:${cacheKey}`, 14 * 86400_000);
     if (
       idbSurface &&
@@ -1857,23 +1887,22 @@ async function fetchDirectSurface(params: URLSearchParams): Promise<AirfieldSurf
       const curated = buildCuratedSeedSurface(catalog?.icao ?? icao);
       if (curated.length > 0) {
         runways = curated;
-      } else if (catalog) {
-        catalog.runways.forEach((r, idx) => {
-          const rad = (r.headingDeg * Math.PI) / 180;
-          const halfLenDeg = (r.lengthFt / 6076 / 60) * 0.5;
-          const cosLat = Math.cos((catalog.lat * Math.PI) / 180);
-          const offsetLon = (idx - (catalog.runways.length - 1) / 2) * 0.0024;
-          const dLat = Math.cos(rad) * halfLenDeg;
-          const dLon = (Math.sin(rad) * halfLenDeg) / cosLat;
-          const p1: [number, number] = [catalog.lat - dLat, catalog.lon + offsetLon - dLon];
-          const p2: [number, number] = [catalog.lat + dLat, catalog.lon + offsetLon + dLon];
-          runways.push({
-            id: `cat-rwy-${r.ident}`,
-            kind: 'runway',
-            ref: r.ident,
-            widthM: 45,
-            coords: [p1, p2],
-          });
+      } else if (catalog && catalog.runways.length > 0) {
+        const r = catalog.runways[0];
+        const rad = (r.headingDeg * Math.PI) / 180;
+        const halfLenDeg = (r.lengthFt / 6076 / 60) * 0.5;
+        const cosLat = Math.max(0.25, Math.cos((catalog.lat * Math.PI) / 180));
+        const dLat = Math.cos(rad) * halfLenDeg;
+        const dLon = (Math.sin(rad) * halfLenDeg) / cosLat;
+        runways.push({
+          id: `cat-rwy-${r.ident}`,
+          kind: 'runway',
+          ref: r.ident,
+          widthM: 45,
+          coords: [
+            [catalog.lat - dLat, catalog.lon - dLon],
+            [catalog.lat + dLat, catalog.lon + dLon],
+          ],
         });
       }
     }

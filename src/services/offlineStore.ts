@@ -99,11 +99,13 @@ export async function saveFlightSnapshot(key: string, flights: LiveFlight[], fet
 
 export async function loadFlightSnapshot(
   key: string,
+  maxAgeMs = 20 * 60_000,
 ): Promise<{flights: LiveFlight[]; fetchedAt: number} | null> {
   try {
     const db = await getDb();
     const record = await db.get('snapshots', key);
-    return record ? {flights: record.flights, fetchedAt: record.fetchedAt} : null;
+    if (!record || Date.now() - record.fetchedAt > maxAgeMs) return null;
+    return {flights: record.flights, fetchedAt: record.fetchedAt};
   } catch {
     return null;
   }

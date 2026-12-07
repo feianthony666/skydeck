@@ -44,6 +44,8 @@ export interface AirlineLivery {
 export type AircraftAirframeSubtype =
   | 'a380'
   | 'b747'
+  | 'b748'
+  | 'beluga'
   | 'b787'
   | 'a350'
   | 'b777'
@@ -54,8 +56,12 @@ export type AircraftAirframeSubtype =
   | 'tTail'
   | 'bizjet'
   | 'turboprop'
+  | 'lightprop'
+  | 'vtailprop'
   | 'fighter'
-  | 'milcargo';
+  | 'milcargo'
+  | 'heli'
+  | 'ah64';
 
 export interface AircraftGeometrySpec {
   code: string;
@@ -1460,6 +1466,12 @@ export function resolveAircraftSpec(typeCode: string): AircraftGeometrySpec {
   if (/^A38/.test(t)) {
     return {code: t, name: 'Airbus A380-800', category: 'widebody', subtype: 'a380', isAirbus: true, lengthScale: 1.42, wingspanScale: 1.46, fuselageRadius: 0.62, engines: 4, winglets: true};
   }
+  if (/^(A3ST|A306|BLG)/.test(t)) {
+    return {code: t, name: 'Airbus A300-600ST Beluga', category: 'widebody', subtype: 'beluga', isAirbus: true, lengthScale: 1.18, wingspanScale: 1.18, fuselageRadius: 0.56, engines: 2, winglets: true};
+  }
+  if (/^(B748|VC25)/.test(t)) {
+    return {code: t, name: t.startsWith('VC') ? 'Boeing VC-25A' : 'Boeing 747-8', category: 'widebody', subtype: 'b748', isAirbus: false, lengthScale: 1.44, wingspanScale: 1.40, fuselageRadius: 0.55, engines: 4, winglets: false};
+  }
   if (/^B74/.test(t)) {
     return {code: t, name: 'Boeing 747', category: 'widebody', subtype: 'b747', isAirbus: false, lengthScale: 1.38, wingspanScale: 1.34, fuselageRadius: 0.54, engines: 4, winglets: true};
   }
@@ -1474,28 +1486,46 @@ export function resolveAircraftSpec(typeCode: string): AircraftGeometrySpec {
   }
   if (/^(A33|A34|B76)/.test(t)) {
     const isAb = t.startsWith('A');
-    return {code: t, name: t, category: 'widebody', subtype: 'a330', isAirbus: isAb, lengthScale: 1.2, wingspanScale: 1.24, fuselageRadius: 0.44, engines: t.startsWith('A34') ? 4 : 2, winglets: true};
+    return {code: t, name: t === 'B764' ? 'Boeing 767-400ER' : t, category: 'widebody', subtype: 'a330', isAirbus: isAb, lengthScale: t === 'B764' ? 1.24 : 1.2, wingspanScale: t === 'B764' ? 1.28 : 1.24, fuselageRadius: 0.44, engines: t.startsWith('A34') ? 4 : 2, winglets: true};
   }
   if (/^C919/.test(t)) {
     return {code: t, name: 'COMAC C919', category: 'narrowbody', subtype: 'c919', isAirbus: true, lengthScale: 1.02, wingspanScale: 1.02, fuselageRadius: 0.35, engines: 2, winglets: true};
   }
+  if (/^(BCS1|BCS3|A22)/.test(t)) {
+    return {code: t, name: 'Airbus A220', category: 'narrowbody', subtype: 'a320', isAirbus: true, lengthScale: 0.94, wingspanScale: 0.96, fuselageRadius: 0.31, engines: 2, winglets: true};
+  }
   if (/^(A31|A32|A20|A21)/.test(t)) {
-    return {code: t, name: `Airbus ${t}`, category: 'narrowbody', subtype: 'a320', isAirbus: true, lengthScale: 1.0, wingspanScale: 1.0, fuselageRadius: 0.34, engines: 2, winglets: true};
+    return {code: t, name: `Airbus ${t}`, category: 'narrowbody', subtype: 'a320', isAirbus: true, lengthScale: t === 'A321' || t === 'A21N' ? 1.08 : 1.0, wingspanScale: 1.0, fuselageRadius: 0.34, engines: 2, winglets: true};
   }
-  if (/^(B73|B38|B39|B75)/.test(t)) {
-    return {code: t, name: `Boeing ${t}`, category: 'narrowbody', subtype: 'b737', isAirbus: false, lengthScale: 1.0, wingspanScale: 0.99, fuselageRadius: 0.33, engines: 2, winglets: true};
+  if (/^(B73|B37|B38|B39|B3J|B75|C32)/.test(t)) {
+    const isMax = /^B3[789J]/.test(t);
+    const is757 = /^(B75|C32)/.test(t);
+    return {code: t, name: t.startsWith('C32') ? 'Boeing C-32A/B' : isMax ? `Boeing 737 MAX` : `Boeing ${t}`, category: 'narrowbody', subtype: 'b737', isAirbus: false, lengthScale: is757 ? 1.12 : 1.0, wingspanScale: is757 ? 1.04 : 0.99, fuselageRadius: 0.33, engines: 2, winglets: true};
   }
-  if (/^(AT4|AT7|DH8|DHC|MA60|SF34|PC12)/.test(t)) {
-    return {code: t, name: t, category: 'regional', subtype: 'turboprop', isAirbus: false, lengthScale: 0.78, wingspanScale: 0.92, fuselageRadius: 0.25, engines: 2, winglets: false, tTail: /AT[47]|DH8/.test(t)};
+  if (/^(H64|AH64)/.test(t)) {
+    return {code: t, name: 'AH-64 Apache', category: 'regional', subtype: 'ah64', isAirbus: false, lengthScale: 0.68, wingspanScale: 0.64, fuselageRadius: 0.22, engines: 2, winglets: false};
+  }
+  if (/^(B407|AS50|EC35|EC45|H135|H145|A139|AW13|B212|MD50|H500|B06|R44|S76|S92|UH60|HELI)/.test(t)) {
+    return {code: t, name: t, category: 'regional', subtype: 'heli', isAirbus: false, lengthScale: 0.66, wingspanScale: 0.62, fuselageRadius: 0.24, engines: 2, winglets: false};
+  }
+  if (/^(BE35|V35)/.test(t)) {
+    return {code: t, name: 'Beech V35 Bonanza', category: 'regional', subtype: 'vtailprop', isAirbus: false, lengthScale: 0.56, wingspanScale: 0.72, fuselageRadius: 0.19, engines: 2, winglets: false};
+  }
+  if (/^(SR22|C182|C172|C206|PA28|DA40)/.test(t)) {
+    return {code: t, name: t.startsWith('SR') ? 'Cirrus SR22T' : t.startsWith('C182') ? 'Cessna 182RG' : t, category: 'regional', subtype: 'lightprop', isAirbus: false, lengthScale: 0.56, wingspanScale: 0.74, fuselageRadius: 0.19, engines: 2, winglets: false};
+  }
+  if (/^(AT4|AT7|DH8|DHC|MA60|SF34|PC12|BE30|B350|SW4|BE20)/.test(t)) {
+    const tTail = /AT[47]|DH8|BE30|B350|BE20/.test(t);
+    return {code: t, name: /B350|BE30/.test(t) ? 'King Air 350' : t === 'SW4' ? 'Fairchild Metro' : t, category: 'regional', subtype: 'turboprop', isAirbus: false, lengthScale: /SW4|B350|BE30/.test(t) ? 0.72 : 0.78, wingspanScale: 0.92, fuselageRadius: 0.24, engines: 2, winglets: false, tTail};
   }
   if (/^(C17|C130|C30J|Y20|A400|IL76)/.test(t)) {
     return {code: t, name: t, category: 'widebody', subtype: 'milcargo', isAirbus: false, lengthScale: 1.18, wingspanScale: 1.26, fuselageRadius: 0.48, engines: 4, winglets: false, tTail: true};
   }
-  if (/^(F16|F18|F22|F35|J20|EUFI)/.test(t)) {
-    return {code: t, name: t, category: 'regional', subtype: 'fighter', isAirbus: false, lengthScale: 0.62, wingspanScale: 0.48, fuselageRadius: 0.19, engines: 2, winglets: false};
+  if (/^(F16|F18|F22|F35|J20|EUFI|T45|T38|HAWK)/.test(t)) {
+    return {code: t, name: t === 'T45' ? 'T-45 Goshawk' : t, category: 'regional', subtype: 'fighter', isAirbus: false, lengthScale: 0.62, wingspanScale: 0.48, fuselageRadius: 0.19, engines: 2, winglets: false};
   }
-  if (/^(GLF|G65|GLEX|CL6|FA7|C68|PC24)/.test(t)) {
-    return {code: t, name: t, category: 'regional', subtype: 'bizjet', isAirbus: false, lengthScale: 0.76, wingspanScale: 0.78, fuselageRadius: 0.23, engines: 2, winglets: true, tTail: true};
+  if (/^(GLF|G550|G65|GLEX|CL6|FA7|C68|C750|PC24)/.test(t)) {
+    return {code: t, name: t === 'C750' ? 'Citation X' : t === 'GLF5' ? 'Gulfstream G550' : t, category: 'regional', subtype: 'bizjet', isAirbus: false, lengthScale: 0.76, wingspanScale: 0.78, fuselageRadius: 0.23, engines: 2, winglets: true, tTail: true};
   }
   if (/^(ARJ|C909|CRJ|E17|E19|ERJ|MD8|MD9)/.test(t)) {
     const tTail = /ARJ|C909|CRJ|MD/.test(t);

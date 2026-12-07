@@ -99,12 +99,12 @@ export function resolveFr24ModelClass(aircraftType?: string, callsign?: string):
   // Super 4-engine double-decker
   if (/^A38[08]?$/.test(t) || t === 'A388') return 'a380';
 
-  // 4-engine Heavies (B747 / A340 / AN124 / C5 / IL96 / AN225)
-  if (/^(B74|A34|AN124|A124|A225|IL96)/.test(t)) return 'heavy4';
+  // 4-engine Heavies (B747 / VC25 / A340 / AN124 / C5 / IL96 / AN225)
+  if (/^(B74|VC25|A34|AN124|A124|A225|IL96)/.test(t)) return 'heavy4';
 
   // Helicopters / Tiltrotors
   if (
-    /^(EC\d|H1\d|H2\d|AS3|AS5|AW1|B06|B212|B407|B412|B429|B505|R22|R44|R66|S76|S92|UH\d|CH\d|AH\d|MI\d|KA\d|MD5|MD6|EN28|BK17)/.test(
+    /^(EC\d|H1\d|H2\d|H50|H64|AS3|AS5|AW1|A139|B06|B212|B407|B412|B429|B505|R22|R44|R66|S76|S92|UH\d|CH\d|AH\d|MI\d|KA\d|MD5|MD6|EN28|BK17)/.test(
       t,
     ) ||
     t === 'HELI'
@@ -133,20 +133,20 @@ export function resolveFr24ModelClass(aircraftType?: string, callsign?: string):
     return 'milcargo';
   }
 
-  // Widebody Twinjets (and Trijet MD11/DC10)
-  if (/^(B77|B78|A35|A33|B76|MD11|DC10|B77L|B77W|B772|B773|B788|B789|B78X|A359|A35K|A332|A333|A338|A339|B763|B764)/.test(t)) {
+  // Widebody Twinjets (B777 / B787 / A350 / A330 / B767 / A300-600ST Beluga / Trijet MD11/DC10)
+  if (/^(A3ST|A306|BLG|B77|B78|A35|A33|B76|MD11|DC10|B77L|B77W|B772|B773|B788|B789|B78X|A359|A35K|A332|A333|A338|A339|B763|B764)/.test(t)) {
     return 'widebody';
   }
 
-  // Turboprops
+  // Turboprops (ATR, Dash 8, King Air 350, Metro SW4, PC-12, Caravan)
   if (
-    /^(AT4|AT7|DH8|DHC|SF34|J328|E120|B190|BE20|BE30|BE9L|SW4|PC12|C208|C402|C414|AN24|AN26|MA60|Y12|P180|TBM)/.test(t)
+    /^(AT4|AT7|DH8|DHC|SF34|J328|E120|B190|BE20|BE30|B350|BE9L|SW4|PC12|C208|C402|C414|AN24|AN26|MA60|Y12|P180|TBM)/.test(t)
   ) {
     return 'turboprop';
   }
 
-  // Light Single-Engine GA Piston / Trainers
-  if (/^(C15|C17|C18|C20|C21|P28|PA2|PA3|PA4|SR2|DA2|DA4|DA6|BE3|BE5|M20|RV|DR4|AC11|GLID)/.test(t)) {
+  // Light Single-Engine GA Piston / Trainers (C172, C182RG, Beech V35, Cirrus SR22T)
+  if (/^(C15|C17|C18|C20|C21|P28|PA2|PA3|PA4|SR2|DA2|DA4|DA6|BE3|BE5|V35|M20|RV|DR4|AC11|GLID)/.test(t)) {
     return 'lightprop';
   }
 
@@ -164,7 +164,7 @@ export function resolveFr24ModelClass(aircraftType?: string, callsign?: string):
     return 'rearjet';
   }
 
-  // Commercial Narrowbodies (A320, B737, C919, B757, A220)
+  // Commercial Narrowbodies (A320, B737, B737 MAX, C-32A/B, C919, B757, A220)
   return 'narrowbody';
 }
 

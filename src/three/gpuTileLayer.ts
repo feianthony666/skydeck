@@ -219,7 +219,7 @@ export class GpuTileManager {
     if (!tex) {
       const canvas = createFallbackGridCanvas(kind, 256);
       tex = new THREE.CanvasTexture(canvas);
-      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.colorSpace = THREE.NoColorSpace;
       this.fallbackTextures.set(kind, tex);
     }
     return tex;
@@ -707,23 +707,24 @@ export class GpuTileManager {
                 varying vec2 vUv;
                 void main() {
                   vec4 texel = texture2D(uTex, vUv);
-                  if (uIsFallback > 0.5) {
-                    gl_FragColor = vec4(uLand * (0.97 + 0.03 * texel.r), 1.0);
-                    return;
-                  }
                   vec3 col = uLand;
-                  col = mix(col, uVeg, clamp(texel.g, 0.0, 1.0));
-                  float resW = smoothstep(0.08, 0.36, texel.b);
-                  float bldgW = smoothstep(0.46, 0.72, texel.b);
-                  col = mix(col, uRes, resW * 0.9);
-                  col = mix(col, uBldg, bldgW);
-                  col = mix(col, uWater, clamp(texel.r, 0.0, 1.0));
-                  if (uHasLabel > 0.5) {
-                    vec4 lbl = texture2D(uLabelTex, vUv);
-                    col = mix(col, uLabelHalo, clamp(lbl.g * 0.92, 0.0, 1.0));
-                    col = mix(col, uLabelText, clamp(lbl.r, 0.0, 1.0));
+                  if (uIsFallback > 0.5) {
+                    col = mix(uLand, uBldg, clamp(texel.r * 0.25, 0.0, 1.0));
+                  } else {
+                    col = mix(col, uVeg, clamp(texel.g, 0.0, 1.0));
+                    float resW = smoothstep(0.08, 0.36, texel.b);
+                    float bldgW = smoothstep(0.46, 0.72, texel.b);
+                    col = mix(col, uRes, resW * 0.9);
+                    col = mix(col, uBldg, bldgW);
+                    col = mix(col, uWater, clamp(texel.r, 0.0, 1.0));
+                    if (uHasLabel > 0.5) {
+                      vec4 lbl = texture2D(uLabelTex, vUv);
+                      col = mix(col, uLabelHalo, clamp(lbl.g * 0.92, 0.0, 1.0));
+                      col = mix(col, uLabelText, clamp(lbl.r, 0.0, 1.0));
+                    }
                   }
                   gl_FragColor = vec4(col, 1.0);
+                  #include <colorspace_fragment>
                 }
               `,
               transparent: false,
@@ -823,6 +824,7 @@ export class GpuTileManager {
                     else if (idx == 9) col = uPalette[9];
                     else if (idx == 10) col = uPalette[10];
                     gl_FragColor = vec4(col, vAlpha * aa);
+                    #include <colorspace_fragment>
                   }
                 `,
                 transparent: true,
@@ -951,6 +953,7 @@ export class GpuTileManager {
                     if (warmness < 0.38 || texel.a < 0.2) discard;
                   }
                   gl_FragColor = vec4(texel.rgb, texel.a * uOpacity);
+                  #include <colorspace_fragment>
                 }
               `,
               transparent: true,

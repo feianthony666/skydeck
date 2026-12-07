@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Compass,
   History,
   LocateFixed,
   Moon,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {type PlaybackState} from './components/BottomOpsDrawer';
+import {CockpitView} from './components/CockpitView';
 import {CreditsAttributionsModal} from './components/CreditsAttributionsModal';
 import {FlightHistoryView} from './components/FlightHistoryView';
 import {FlightPlannerView} from './components/FlightPlannerView';
@@ -40,6 +42,7 @@ import {
   type RegionPreset,
 } from './data/aviationCatalog';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
+import {getPackedAirfieldSync} from './services/airfieldsPackClient';
 import {apiFetchJson, DEFAULT_CF_WORKER_URL} from './services/directAviationClient';
 import {
   loadCachedAirportDirectory,
@@ -153,6 +156,7 @@ function detectInitialViewFromUrl(): {view: AppView; historyQuery: string} {
   }
   if (hash.startsWith('#/taxi') || viewParam === 'taxi') return {view: 'taxi', historyQuery: ''};
   if (hash.startsWith('#/planner') || viewParam === 'planner') return {view: 'planner', historyQuery: ''};
+  if (hash.startsWith('#/cockpit') || viewParam === 'cockpit') return {view: 'cockpit', historyQuery: ''};
   return {view: 'radar', historyQuery: ''};
 }
 
@@ -336,7 +340,9 @@ export default function App() {
             ? '#/taxi'
             : nextView === 'planner'
               ? '#/planner'
-              : '';
+              : nextView === 'cockpit'
+                ? '#/cockpit'
+                : '';
       if (window.location.hash !== targetHash) {
         try {
           window.history.replaceState(null, '', targetHash || window.location.pathname + window.location.search);
@@ -500,9 +506,13 @@ export default function App() {
 
         if (data.flights.length > 0) {
           const nowMs = Date.now();
+          const nowEpochSec = Math.floor(nowMs / 1000);
           const reg = flightRegistryRef.current;
 
           for (const incoming of data.flights) {
+            if (incoming.lastContactEpoch > 0 && nowEpochSec - incoming.lastContactEpoch > 900) {
+              continue;
+            }
             const key = (incoming.icao24 || incoming.id).toLowerCase();
             const prev = reg.get(key)?.flight;
             const merged: LiveFlight = prev
@@ -1106,7 +1116,8 @@ export default function App() {
     setAirportTrafficFilter('none');
     setAirportBoardLoading(true);
     setAirportBoard(null);
-    setSelectedAirportSurface(null);
+    const instantPacked = getPackedAirfieldSync(ap.icao);
+    setSelectedAirportSurface(instantPacked);
     navigateView('radar');
 
     const matchMarker =
@@ -1505,6 +1516,10 @@ export default function App() {
         onToggleFollow={() => setFollowSelected((v) => !v)}
         onToggleIsolate={() => setIsolateSelected((v) => !v)}
         onToggleFlightTrails={toggleFlightTrails}
+        onOpenCockpit={() => {
+          setRightDashboardOpen(false);
+          navigateView('cockpit');
+        }}
         onCloseFlight={() => {
           setSelectedFlightId(null);
           setFollowSelected(false);
@@ -1634,8 +1649,22 @@ export default function App() {
         }}
       />
 
+      {/* Full-Screen 3D GeoFS + Cesium + MSFS Environment Cockpit View */}
+      {activeView === 'cockpit' && (
+        <div className="fixed inset-0 z-[560]">
+          <CockpitView
+            flight={selectedFlight}
+            flights={flights}
+            airports={airportsWeather}
+            isDarkTheme={theme === 'dark'}
+            onSelectFlight={(f) => handleSelectFlight(f)}
+            onBackToRadar={() => navigateView('radar')}
+          />
+        </div>
+      )}
+
       {/* Full Workspace Overlay (History Sub-Domain · Taxi & ACARS · Flight Planner) */}
-      {activeView !== 'radar' && (
+      {activeView !== 'radar' && activeView !== 'cockpit' && (
         <section
           aria-label="Workspace panel"
           className={`fixed z-[540] border border-border bg-card/96 backdrop-blur-md shadow-2xl overflow-y-auto transition-all duration-200 ${
@@ -1688,6 +1717,10 @@ export default function App() {
                 theme={theme}
                 onRefreshAcars={fetchAcars}
                 onInspectFlight={(f) => handleSelectFlight(f)}
+                onOpenCockpit={(f) => {
+                  handleSelectFlight(f);
+                  navigateView('cockpit');
+                }}
               />
             </div>
           )}
@@ -1719,11 +1752,11 @@ export default function App() {
 
       <CreditsAttributionsModal open={creditsOpen} onClose={() => setCreditsOpen(false)} />
 
-      {/* Streamlined Bottom Navigation Dock */}
-      {isPortraitMobile ? (
+      {/* Streamlined Bottom Navigation Dock (hidden inside Cockpit View which manages its own dock) */}
+      {activeView === 'cockpit' ? null : isPortraitMobile ? (
         <nav
           aria-label="SkyDeck mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-[600] h-16 pb-safe bg-card/95 backdrop-blur-md border-t border-border grid grid-cols-5 items-center shadow-2xl"
+          className="fixed bottom-0 left-0 right-0 z-[600] h-16 pb-safe bg-card/95 backdrop-blur-md border-t border-border grid grid-cols-6 items-center shadow-2xl"
         >
           {(
             [
@@ -1765,6 +1798,16 @@ export default function App() {
                 onClick: () => {
                   setRightDashboardOpen(false);
                   navigateView('taxi');
+                },
+              },
+              {
+                id: 'cockpit',
+                label: 'Cockpit',
+                icon: <Compass className="w-5 h-5" />,
+                active: false,
+                onClick: () => {
+                  setRightDashboardOpen(false);
+                  navigateView('cockpit');
                 },
               },
               {
@@ -1824,6 +1867,7 @@ export default function App() {
                 {(
                   [
                     {id: 'radar', label: 'Radar'},
+                    {id: 'cockpit', label: 'Cockpit'},
                     {id: 'history', label: 'History'},
                     {id: 'taxi', label: 'Taxi'},
                     {id: 'planner', label: 'Plan'},

@@ -29,6 +29,8 @@ export interface CockpitRefs {
 export interface ApronRefs {
   group: THREE.Group;
   radarDish: THREE.Group;
+  setWind: (dirDeg: number, speedKts: number) => void;
+  tickAnimation: (timeSec: number) => void;
   dispose: () => void;
 }
 
@@ -753,14 +755,19 @@ export function buildAirportApronGroup(maxAnisotropy = 1): ApronRefs {
   });
   const terminal = new THREE.Mesh(termGeo, termMat);
   terminal.position.set(42, 4.6, -48);
+  terminal.castShadow = true;
+  terminal.receiveShadow = true;
   const glassWall = new THREE.Mesh(glassWallGeo, glassWallMat);
   glassWall.position.set(42, 4.5, -39.9);
+  glassWall.castShadow = true;
   group.add(terminal, glassWall);
 
   const jetbridgeGeo = new THREE.BoxGeometry(16, 2.4, 2.2);
   const jetbridge = new THREE.Mesh(jetbridgeGeo, termMat);
   jetbridge.position.set(16, 4.1, -24);
   jetbridge.rotation.y = 0.24;
+  jetbridge.castShadow = true;
+  jetbridge.receiveShadow = true;
   group.add(jetbridge);
   disposables.push(termGeo, termMat, glassWallGeo, glassWallMat, jetbridgeGeo);
 
@@ -770,8 +777,11 @@ export function buildAirportApronGroup(maxAnisotropy = 1): ApronRefs {
   const tugMat = new THREE.MeshStandardMaterial({color: '#F59E0B', roughness: 0.42, metalness: 0.25});
   const tug = new THREE.Mesh(tugBodyGeo, tugMat);
   tug.position.set(-2.6, 0.55, -5.8);
+  tug.castShadow = true;
+  tug.receiveShadow = true;
   const tugCab = new THREE.Mesh(tugCabGeo, glassWallMat);
   tugCab.position.set(-2.6, 1.32, -5.3);
+  tugCab.castShadow = true;
   group.add(tug, tugCab);
   disposables.push(tugBodyGeo, tugCabGeo, tugMat);
 
@@ -780,8 +790,11 @@ export function buildAirportApronGroup(maxAnisotropy = 1): ApronRefs {
   const towerCabGeo = new THREE.CylinderGeometry(4.4, 3.1, 4.6, 14);
   const towerShaft = new THREE.Mesh(towerShaftGeo, termMat);
   towerShaft.position.set(52, 14, -74);
+  towerShaft.castShadow = true;
+  towerShaft.receiveShadow = true;
   const towerCab = new THREE.Mesh(towerCabGeo, glassWallMat);
   towerCab.position.set(52, 29, -74);
+  towerCab.castShadow = true;
   group.add(towerShaft, towerCab);
 
   const radarDish = new THREE.Group();
@@ -789,13 +802,66 @@ export function buildAirportApronGroup(maxAnisotropy = 1): ApronRefs {
   const radarBarGeo = new THREE.BoxGeometry(3.8, 0.6, 0.35);
   const radarBarMat = new THREE.MeshStandardMaterial({color: '#E2E8F0', roughness: 0.3, metalness: 0.7});
   const radarBar = new THREE.Mesh(radarBarGeo, radarBarMat);
+  radarBar.castShadow = true;
   radarDish.add(radarBar);
   group.add(radarDish);
   disposables.push(towerShaftGeo, towerCabGeo, radarBarGeo, radarBarMat);
 
+  // Illuminated Runway-Side METAR Windsock Assembly
+  const sockPoleGeo = new THREE.CylinderGeometry(0.12, 0.16, 7.5, 8);
+  const sockPoleMat = new THREE.MeshStandardMaterial({color: '#F1F5F9', roughness: 0.4, metalness: 0.55});
+  const sockPole = new THREE.Mesh(sockPoleGeo, sockPoleMat);
+  sockPole.position.set(-19, 3.75, -18);
+  sockPole.castShadow = true;
+  group.add(sockPole);
+
+  const sockYawPivot = new THREE.Group();
+  sockYawPivot.position.set(-19, 7.35, -18);
+  group.add(sockYawPivot);
+
+  const sockTiltPivot = new THREE.Group();
+  sockYawPivot.add(sockTiltPivot);
+
+  const sockOrangeMat = new THREE.MeshStandardMaterial({color: '#F97316', roughness: 0.75, side: THREE.DoubleSide});
+  const sockWhiteMat = new THREE.MeshStandardMaterial({color: '#F8FAFC', roughness: 0.75, side: THREE.DoubleSide});
+  const coneSegWidths: Array<[number, number, number, boolean]> = [
+    [0.52, 0.44, 0.9, true],
+    [0.44, 0.36, 0.9, false],
+    [0.36, 0.28, 0.9, true],
+    [0.28, 0.20, 0.9, false],
+    [0.20, 0.13, 0.9, true],
+  ];
+  let curZ = 0.45;
+  for (const [rTop, rBot, len, isOrange] of coneSegWidths) {
+    const segGeo = new THREE.CylinderGeometry(rBot, rTop, len, 10, 1, true);
+    segGeo.rotateX(Math.PI / 2);
+    const seg = new THREE.Mesh(segGeo, isOrange ? sockOrangeMat : sockWhiteMat);
+    seg.position.z = curZ;
+    seg.castShadow = true;
+    sockTiltPivot.add(seg);
+    disposables.push(segGeo);
+    curZ += len;
+  }
+  disposables.push(sockPoleGeo, sockPoleMat, sockOrangeMat, sockWhiteMat);
+
+  let targetSockYaw = 0;
+  let targetSockSpeed = 8;
+
   return {
     group,
     radarDish,
+    setWind: (dirDeg: number, speedKts: number) => {
+      if (!Number.isFinite(dirDeg)) return;
+      targetSockSpeed = Math.max(0, speedKts || 0);
+      const blowTowardDeg = (dirDeg + 180) % 360;
+      targetSockYaw = -THREE.MathUtils.degToRad(blowTowardDeg);
+    },
+    tickAnimation: (timeSec: number) => {
+      const flutter = Math.sin(timeSec * (2.5 + targetSockSpeed * 0.22)) * (0.04 + Math.min(0.14, targetSockSpeed * 0.004));
+      sockYawPivot.rotation.y = targetSockYaw + flutter;
+      const extendFrac = THREE.MathUtils.clamp(targetSockSpeed / 18, 0.1, 1.0);
+      sockTiltPivot.rotation.x = THREE.MathUtils.lerp(1.15, 0.05, extendFrac) + Math.abs(flutter) * 0.25;
+    },
     dispose: () => {
       for (const d of disposables) d.dispose();
     },

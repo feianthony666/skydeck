@@ -1,5 +1,8 @@
 import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 import {gunzipSync, inflateRawSync} from 'node:zlib';
+import {GoogleGenAI, Type} from '@google/genai';
 import {XMLParser} from 'fast-xml-parser';
 import {AIRPORT_CATALOG} from '../src/data/aviationCatalog';
 import type {
@@ -90,6 +93,23 @@ const photoCache = new Map<string, {ts: number; photo: AircraftPhoto | null}>();
 const hexDbCache = new Map<string, {ts: number; meta: Record<string, string> | null}>();
 const airportBoardCache = new Map<string, {ts: number; board: AirportBoardResponse}>();
 const surfaceCache = new Map<string, {ts: number; data: AirfieldSurfaceData}>();
+
+// Atomically pre-hydrate major hub airfield layouts from bundled pack on server startup
+try {
+  const packPath = path.join(process.cwd(), 'public/data/airfields-pack.json');
+  if (fs.existsSync(packPath)) {
+    const rawPack = JSON.parse(fs.readFileSync(packPath, 'utf8')) as Record<string, AirfieldSurfaceData>;
+    const nowTs = Date.now();
+    for (const [k, surf] of Object.entries(rawPack)) {
+      if (surf && Array.isArray(surf.runways)) {
+        surfaceCache.set(k.toUpperCase(), {ts: nowTs, data: surf});
+      }
+    }
+  }
+} catch {
+  // Non-fatal if static pack hasn't been generated yet
+}
+
 const openSkySectorCache = new Map<string, {ts: number; flights: LiveFlight[]}>();
 const safetyRecordCache = new Map<string, {ts: number; data: SafetyRecordResponse}>();
 const pastFlightsCache = new Map<string, {ts: number; items: PastFlightRecord[]}>();
@@ -1009,7 +1029,8 @@ function parseFr24Feed(raw: Record<string, unknown>): LiveFlight[] {
 
     const aircraftType = String((hasRadarPrefix ? arr[8] : arr[7]) ?? 'A320').toUpperCase();
     const registration = String((hasRadarPrefix ? arr[9] : arr[8]) ?? '');
-    const ts = Number(hasRadarPrefix ? arr[10] : arr[9]) || nowSec;
+    const rawTs = Number(hasRadarPrefix ? arr[10] : arr[9]);
+    const ts = Number.isFinite(rawTs) && rawTs > 1_000_000_000 && rawTs <= nowSec + 180 ? rawTs : nowSec;
     const origin = String((hasRadarPrefix ? arr[11] : arr[10]) ?? '');
     const destination = String((hasRadarPrefix ? arr[12] : arr[11]) ?? '');
     const flightNumber = String((hasRadarPrefix ? arr[13] : arr[12]) ?? '');
@@ -1054,7 +1075,7 @@ async function fetchFr24WebSingle(
   lamax: number,
   lomax: number,
 ): Promise<LiveFlight[]> {
-  const url = `https://data-cloud.flightradar24.com/zones/fcgi/feed.js?bounds=${lamax.toFixed(3)},${lamin.toFixed(3)},${lomin.toFixed(3)},${lomax.toFixed(3)}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=1&air=1&vehicles=0&estimated=1&maxage=14400&gliders=1&stats=1`;
+  const url = `https://data-cloud.flightradar24.com/zones/fcgi/feed.js?bounds=${lamax.toFixed(3)},${lamin.toFixed(3)},${lomin.toFixed(3)},${lomax.toFixed(3)}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=1&air=1&vehicles=0&estimated=0&maxage=300&gliders=1&stats=1`;
   const res = await fetch(url, {
     headers: {
       ...BROWSER_HEADERS,
@@ -1984,8 +2005,16 @@ export function createApiRouter(): express.Router {
       }
     }
 
+    const nowEpochSec = Math.floor(Date.now() / 1000);
     const flights = Array.from(mergedMap.values())
-      .filter((f) => f.lat >= lamin - 1.5 && f.lat <= lamax + 1.5 && f.lon >= lomin - 1.5 && f.lon <= lomax + 1.5)
+      .filter(
+        (f) =>
+          f.lat >= lamin - 1.5 &&
+          f.lat <= lamax + 1.5 &&
+          f.lon >= lomin - 1.5 &&
+          f.lon <= lomax + 1.5 &&
+          (f.lastContactEpoch <= 0 || nowEpochSec - f.lastContactEpoch <= 900),
+      )
       .sort((a, b) => {
         const aEmerg = a.squawk === '7700' || a.squawk === '7600' || a.squawk === '7500' ? 1 : 0;
         const bEmerg = b.squawk === '7700' || b.squawk === '7600' || b.squawk === '7500' ? 1 : 0;
@@ -2948,6 +2977,23 @@ export function createApiRouter(): express.Router {
   let serverOverpassCursor = 0;
   const serverMirrorCooldowns = new Map<string, number>();
 
+  // 2d-batch. Return cached or pack layouts for multiple airports at once
+  router.get('/surface/batch', (req, res) => {
+    const rawList = String(req.query.icaos ?? '')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+      .slice(0, 40);
+    const items: Record<string, AirfieldSurfaceData> = {};
+    for (const code of rawList) {
+      const hit = surfaceCache.get(code);
+      if (hit && hit.data.source === 'osm-overpass') {
+        items[code] = hit.data;
+      }
+    }
+    res.json({items});
+  });
+
   // 2d. Detailed Vectorized Airfield Surface (OSM Terminals, Aprons, Stands & Taxiways + Collinear Runway Alignment)
   router.get('/surface', async (req, res) => {
     const rawCode = String(req.query.icao ?? '').trim().toUpperCase();
@@ -3101,23 +3147,22 @@ export function createApiRouter(): express.Router {
         const curated = buildCuratedSeedSurface(catalog?.icao ?? icao);
         if (curated.length > 0) {
           runways = curated;
-        } else if (catalog) {
-          catalog.runways.forEach((r, idx) => {
-            const rad = (r.headingDeg * Math.PI) / 180;
-            const halfLenDeg = (r.lengthFt / 6076 / 60) * 0.5;
-            const cosLat = Math.cos((catalog.lat * Math.PI) / 180);
-            const offsetLon = (idx - (catalog.runways.length - 1) / 2) * 0.0024;
-            const dLat = Math.cos(rad) * halfLenDeg;
-            const dLon = (Math.sin(rad) * halfLenDeg) / cosLat;
-            const p1: [number, number] = [catalog.lat - dLat, catalog.lon + offsetLon - dLon];
-            const p2: [number, number] = [catalog.lat + dLat, catalog.lon + offsetLon + dLon];
-            runways.push({
-              id: `cat-rwy-${r.ident}`,
-              kind: 'runway',
-              ref: r.ident,
-              widthM: 45,
-              coords: [p1, p2],
-            });
+        } else if (catalog && catalog.runways.length > 0) {
+          const r = catalog.runways[0];
+          const rad = (r.headingDeg * Math.PI) / 180;
+          const halfLenDeg = (r.lengthFt / 6076 / 60) * 0.5;
+          const cosLat = Math.max(0.25, Math.cos((catalog.lat * Math.PI) / 180));
+          const dLat = Math.cos(rad) * halfLenDeg;
+          const dLon = (Math.sin(rad) * halfLenDeg) / cosLat;
+          runways.push({
+            id: `cat-rwy-${r.ident}`,
+            kind: 'runway',
+            ref: r.ident,
+            widthM: 45,
+            coords: [
+              [catalog.lat - dLat, catalog.lon - dLon],
+              [catalog.lat + dLat, catalog.lon + dLon],
+            ],
           });
         }
       }
@@ -3901,7 +3946,7 @@ export function createApiRouter(): express.Router {
 
     const [openMeteoRes, pirepRes, isigmetRes, airsigmetRes, metarRes] = await Promise.all([
       fetch(
-        `https://api.open-meteo.com/v1/forecast?latitude=${sampleLats.join(',')}&longitude=${sampleLons.join(',')}&current=wind_speed_10m,wind_direction_10m,cloud_cover,precipitation,visibility,weather_code&hourly=wind_speed_250hPa,wind_direction_250hPa&wind_speed_unit=kn&forecast_days=1`,
+        `https://api.open-meteo.com/v1/forecast?latitude=${sampleLats.join(',')}&longitude=${sampleLons.join(',')}&current=wind_speed_10m,wind_direction_10m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation,visibility,weather_code&hourly=wind_speed_250hPa,wind_direction_250hPa&wind_speed_unit=kn&forecast_days=1`,
         {headers: {'User-Agent': API_USER_AGENT}, signal: AbortSignal.timeout(5200)},
       ).catch(() => null),
       fetch(`https://aviationweather.gov/api/data/pirep?format=json&bbox=${clampedBbox}`, {
@@ -3958,6 +4003,9 @@ export function createApiRouter(): express.Router {
         upperSpeedKts: uSpd,
         upperDirDeg: uDir,
         cloudCoverPct: Math.round(Number(cur.cloud_cover ?? 0) || 0),
+        cloudLowPct: Math.round(Number(cur.cloud_cover_low ?? 0) || 0),
+        cloudMidPct: Math.round(Number(cur.cloud_cover_mid ?? 0) || 0),
+        cloudHighPct: Math.round(Number(cur.cloud_cover_high ?? 0) || 0),
         precipMm: Number(cur.precipitation ?? 0) || 0,
         visibilityM: Number.isFinite(visM) ? visM : 24000,
         weatherCode: Number.isFinite(wmo) ? wmo : 0,
@@ -4390,6 +4438,61 @@ export function createApiRouter(): express.Router {
     return {elevM: Math.round(base), source: 'relief-model'};
   };
 
+  interface BundledDemEntry {
+    lat: number;
+    lon: number;
+    spanDeg: number;
+    gridN: number;
+    heightsM: number[];
+    source: string;
+  }
+  let bundledDemHubs: Map<string, BundledDemEntry> | null = null;
+  const loadBundledDemHubs = (): Map<string, BundledDemEntry> => {
+    if (bundledDemHubs) return bundledDemHubs;
+    bundledDemHubs = new Map();
+    try {
+      const p = path.resolve(process.cwd(), 'public', 'packs', 'hub-dem-pack.json');
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as {
+          hubs?: Record<string, BundledDemEntry>;
+        };
+        for (const [k, v] of Object.entries(parsed.hubs ?? {})) {
+          if (v && Array.isArray(v.heightsM) && v.heightsM.length === v.gridN * v.gridN) {
+            bundledDemHubs.set(k.toUpperCase(), v);
+          }
+        }
+      }
+    } catch {
+      // ignore missing dem pack
+    }
+    return bundledDemHubs;
+  };
+
+  const sampleBundledDem = (lat: number, lon: number): {elevM: number; source: string} | null => {
+    const hubs = loadBundledDemHubs();
+    for (const h of hubs.values()) {
+      const half = h.spanDeg * 0.5;
+      if (Math.abs(lat - h.lat) <= half && Math.abs(lon - h.lon) <= half) {
+        const u = ((lon - (h.lon - half)) / h.spanDeg) * (h.gridN - 1);
+        const v = ((lat - (h.lat - half)) / h.spanDeg) * (h.gridN - 1);
+        const c0 = Math.max(0, Math.min(h.gridN - 1, Math.floor(u)));
+        const c1 = Math.max(0, Math.min(h.gridN - 1, Math.min(h.gridN - 1, c0 + 1)));
+        const r0 = Math.max(0, Math.min(h.gridN - 1, Math.floor(v)));
+        const r1 = Math.max(0, Math.min(h.gridN - 1, Math.min(h.gridN - 1, r0 + 1)));
+        const fc = Math.max(0, Math.min(1, u - c0));
+        const fr = Math.max(0, Math.min(1, v - r0));
+        const h00 = h.heightsM[r0 * h.gridN + c0] ?? 0;
+        const h10 = h.heightsM[r0 * h.gridN + c1] ?? 0;
+        const h01 = h.heightsM[r1 * h.gridN + c0] ?? 0;
+        const h11 = h.heightsM[r1 * h.gridN + c1] ?? 0;
+        const top = h00 + (h10 - h00) * fc;
+        const bot = h01 + (h11 - h01) * fc;
+        return {elevM: Math.round(top + (bot - top) * fr), source: h.source || 'aws-terrarium-dem'};
+      }
+    }
+    return null;
+  };
+
   router.get('/terrain/grid', async (req, res) => {
     const lat = Number.parseFloat(String(req.query.lat ?? '37.62'));
     const lon = Number.parseFloat(String(req.query.lon ?? '-122.38'));
@@ -4398,6 +4501,39 @@ export function createApiRouter(): express.Router {
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
       res.status(400).json({error: 'Invalid coordinates'});
       return;
+    }
+
+    // Check bundled AWS Terrarium hub DEM pack first for sub-millisecond relief response
+    const centerPacked = sampleBundledDem(lat, lon);
+    if (centerPacked && spanDeg <= 0.65) {
+      const heightsM: number[] = [];
+      let allInside = true;
+      for (let r = 0; r < gridN; r++) {
+        const rLat = lat - spanDeg * 0.5 + (r / Math.max(1, gridN - 1)) * spanDeg;
+        for (let c = 0; c < gridN; c++) {
+          const cLon = lon - spanDeg * 0.5 + (c / Math.max(1, gridN - 1)) * spanDeg;
+          const pt = sampleBundledDem(rLat, cLon);
+          if (!pt) {
+            allInside = false;
+            break;
+          }
+          heightsM.push(pt.elevM);
+        }
+        if (!allInside) break;
+      }
+      if (allInside && heightsM.length === gridN * gridN) {
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.json({
+          lat,
+          lon,
+          spanDeg,
+          gridN,
+          heightsM,
+          source: centerPacked.source,
+          attribution: 'Bundled Terrarium / Copernicus GLO-90 Hub DEM Pack',
+        });
+        return;
+      }
     }
 
     // Preload center HGT cell once (fast cached)
@@ -4425,6 +4561,98 @@ export function createApiRouter(): express.Router {
       source: resolvedSource,
       attribution: 'ViewfinderPanoramas SRTM DEM (viewfinderpanoramas.org)',
     });
+  });
+
+  const aiBuildingsCache = new Map<string, {ts: number; profile: Record<string, unknown>}>();
+
+  router.post('/buildings/enhance', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      lat?: number;
+      lon?: number;
+      icao?: string;
+      city?: string;
+      buildingCount?: number;
+    };
+    const lat = Number(body.lat ?? 0);
+    const lon = Number(body.lon ?? 0);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      res.status(400).json({error: 'Invalid coordinates'});
+      return;
+    }
+
+    const cacheKey = `${lat.toFixed(2)}|${lon.toFixed(2)}|${String(body.icao || '').toUpperCase()}`;
+    const cached = aiBuildingsCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 3600_000) {
+      res.json(cached.profile);
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({error: 'GEMINI_API_KEY not configured on server'});
+      return;
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+      });
+      const prompt = [
+        `Classify urban and airport architectural styling around (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+        body.icao ? `near airport ${String(body.icao).toUpperCase()}` : '',
+        body.city ? `in ${String(body.city)}` : '',
+        `for 3D flight simulator building & terminal enhancement (${Number(body.buildingCount || 0)} footprints).`,
+        'Return realistic PBR palette hex colors, architectural archetype, glass curtain wall ratio, rooftop mechanical density, and night window glow intensity.',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              archetype: {
+                type: Type.STRING,
+                description: 'glass-megahub | historic-european | coastal-modern | industrial-cargo | desert-glass',
+              },
+              facadeHex: {type: Type.STRING},
+              glassHex: {type: Type.STRING},
+              roofHex: {type: Type.STRING},
+              accentHex: {type: Type.STRING},
+              glassCurtainRatio: {type: Type.NUMBER},
+              rooftopDetailDensity: {type: Type.NUMBER},
+              obstructionBeaconHeightM: {type: Type.NUMBER},
+              nightEmissiveIntensity: {type: Type.NUMBER},
+              summary: {type: Type.STRING},
+            },
+            required: [
+              'archetype',
+              'facadeHex',
+              'glassHex',
+              'roofHex',
+              'accentHex',
+              'glassCurtainRatio',
+              'rooftopDetailDensity',
+              'obstructionBeaconHeightM',
+              'nightEmissiveIntensity',
+              'summary',
+            ],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(response.text || '{}') as Record<string, unknown>;
+      aiBuildingsCache.set(cacheKey, {ts: Date.now(), profile: parsed});
+      res.json(parsed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gemini architecture enhancement error';
+      res.status(502).json({error: msg});
+    }
   });
 
   return router;

@@ -196,9 +196,18 @@ export function buildFuselageSkinSvg(
       (dx) =>
         `<rect x="${dx - 11}" y="-28" width="22" height="54" rx="4" fill="none" stroke="${
           isFullDarkBase ? '#FFFFFF' : '#475569'
-        }" stroke-width="2.5"/><rect x="${dx - 4}" y="-20" width="8" height="12" rx="2" fill="#1E293B"/>`,
+        }" stroke-width="2.5"/><rect x="${dx - 4}" y="-20" width="8" height="12" rx="2" fill="#1E293B"/><rect x="${dx - 6}" y="-2" width="12" height="3.2" rx="1" fill="#EF4444"/>`,
     )
     .join('');
+
+  const cargoHatches =
+    spec.category === 'widebody' || spec.category === 'narrowbody'
+      ? `
+        <rect x="-255" y="42" width="64" height="34" rx="4" fill="none" stroke="${isFullDarkBase ? 'rgba(255,255,255,0.45)' : 'rgba(71,85,105,0.42)'}" stroke-width="1.8"/>
+        <rect x="195" y="42" width="64" height="34" rx="4" fill="none" stroke="${isFullDarkBase ? 'rgba(255,255,255,0.45)' : 'rgba(71,85,105,0.42)'}" stroke-width="1.8"/>
+        <rect x="-398" y="8" width="16" height="5" fill="#EF4444" opacity="0.72"/>
+      `
+      : '';
 
   const sideBlock = (isStarboard: boolean) => {
     const dir: 1 | -1 = isStarboard ? -1 : 1;
@@ -212,6 +221,7 @@ export function buildFuselageSkinSvg(
         ${specialLivery ? buildSpecialSideSvg(specialLivery, dir) : ''}
         ${windows.join('')}
         ${doors}
+        ${cargoHatches}
         <text x="${-dir * 165}" y="-54" text-anchor="middle" font-family="Outfit, system-ui, sans-serif" font-weight="800" font-size="34" fill="${titleColor}">${titleText}</text>
         ${
           subtitleText

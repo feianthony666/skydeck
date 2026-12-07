@@ -75,19 +75,19 @@ export const GPU_THEME_PALETTES: Record<VectorTheme, GpuThemePalette> = {
     vegetation: '#2f332d', // hsl(93, 5%, 19%)
     residential: '#222221', // hsl(46, 2%, 13%)
     building: '#1f1f1e', // hsl(48, 2%, 12%)
-    river: '#303436', // hsl(203, 6%, 20%)
-    motorway: '#121212', // hsl(358, 0%, 7%)
-    trunk: '#141414',
-    primary: '#161616',
-    secondary: '#191919',
-    minor: '#1b1b1b',
-    service: '#0f0f0f',
-    rail: '#080808', // hsl(358, 0%, 0%)
-    aviation: '#3d3d3d', // hsl(358, 0%, 24%)
-    borderSub: '#363636',
-    borderCountry: '#3b3b3b', // hsl(358, 0%, 23%)
-    labelText: '#b0b0b0', // hsl(358, 0%, 69%)
-    labelHalo: '#141414', // hsl(358, 0%, 8%)
+    river: '#34393b', // hsl(203, 6%, 22%)
+    motorway: '#161616',
+    trunk: '#181818',
+    primary: '#1a1a1a',
+    secondary: '#1c1c1c',
+    minor: '#1e1e1e',
+    service: '#141414',
+    rail: '#141414',
+    aviation: '#525457',
+    borderSub: '#585a5e',
+    borderCountry: '#72757a',
+    labelText: '#b8b9bc',
+    labelHalo: '#141414',
   },
 };
 
@@ -399,10 +399,10 @@ export function buildSemanticTerrainCanvas(mvt: ParsedMvtTile, size = 512): HTML
     ctx.fill('evenodd');
   }
 
-  // Channel B (high): Buildings, Bridges, Piers, Aviation Polygons
+  // Channel B (high): Buildings, Bridges, Piers (exclude coarse basemap aviation/aeroway squares so real OSM airfields render cleanly)
   ctx.beginPath();
   let hasBldg = false;
-  for (const lname of ['building', 'bridge', 'pier', 'aviation', 'aeroway']) {
+  for (const lname of ['building', 'bridge', 'pier']) {
     const lyr = mvt.get(lname);
     if (!lyr) continue;
     const sf = size / lyr.extent;
@@ -623,16 +623,7 @@ export function buildVectorRibbonGeometry(mvt: ParsedMvtTile): THREE.BufferGeome
     }
   }
 
-  // 4. Aviation lines
-  for (const aName of ['aviation_line', 'aeroway']) {
-    const aLyr = mvt.get(aName);
-    if (!aLyr) continue;
-    for (const f of aLyr.features) {
-      if (f.type !== 2) continue;
-      const isRwy = String(f.props.class ?? '') === 'runway';
-      pushPolyline(f.rings, aLyr.extent, 8, 9, isRwy ? 1.8 : 0.9, isRwy ? 6.5 : 3.2, 0);
-    }
-  }
+  // 4. Aviation lines suppressed in basemap so detailed OSM runways/taxiways render without coarse base-layer lines
 
   // 5. Political Boundaries
   for (const bName of ['sub_border', 'country_border_disputed', 'country_border', 'boundary']) {
@@ -714,15 +705,14 @@ export function buildVectorRibbonGeometry(mvt: ParsedMvtTile): THREE.BufferGeome
 /**
  * Generates an instant clean base canvas for immediate zero-flash display while MVT loads.
  */
-export function createFallbackGridCanvas(theme: VectorTheme, size = 256): HTMLCanvasElement {
+export function createFallbackGridCanvas(_theme: VectorTheme, size = 256): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  const pal = GPU_THEME_PALETTES[theme];
-  ctx.fillStyle = pal.land;
+  ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, size, size);
-  ctx.strokeStyle = theme === 'maptiler-dark' ? 'rgba(255,255,255,0.04)' : 'rgba(15,23,42,0.045)';
+  ctx.strokeStyle = 'rgb(255, 0, 0)';
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let i = 0; i <= 4; i++) {

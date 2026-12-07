@@ -2,8 +2,13 @@ import L from 'leaflet';
 import {Plane, Radio, RefreshCw, Search} from 'lucide-react';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {AIRPORT_CATALOG, resolveAirlineLivery, type AirportSpec} from '../data/aviationCatalog';
+import {getPackedAirfieldSync, loadAirfieldsPack} from '../services/airfieldsPackClient';
 import {apiFetchJson} from '../services/directAviationClient';
-import {applyDisplacedThresholds} from '../utils/airfieldGeometry';
+import {
+  applyDisplacedThresholds,
+  computeRunwayWind,
+  findNearestMetarWeather,
+} from '../utils/airfieldGeometry';
 import {buildFr24AircraftSvg, resolveFr24ModelClass} from './aircraftIcons';
 import type {
   AcarsMessage,
@@ -27,6 +32,7 @@ interface TaxiAcarsViewProps {
   theme: 'dark' | 'light';
   onRefreshAcars: () => void;
   onInspectFlight: (flight: LiveFlight) => void;
+  onOpenCockpit?: (flight: LiveFlight) => void;
 }
 
 export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
@@ -36,6 +42,7 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
   theme,
   onRefreshAcars,
   onInspectFlight,
+  onOpenCockpit,
 }) => {
   const [selectedIcao, setSelectedIcao] = useState<string>('ZBAA');
   const [groundTraffic, setGroundTraffic] = useState<LiveFlight[]>([]);
@@ -57,10 +64,17 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
     [selectedIcao],
   );
 
-  const airportWx = useMemo(
-    () => airportsWeather.find((w) => w.icao === selectedIcao),
-    [airportsWeather, selectedIcao],
+  const nearestMetar = useMemo(
+    () =>
+      findNearestMetarWeather(
+        selectedIcao,
+        airportSpec.lat,
+        airportSpec.lon,
+        airportsWeather,
+      ),
+    [airportsWeather, selectedIcao, airportSpec.lat, airportSpec.lon],
   );
+  const airportWx = nearestMetar?.weather;
 
   const fetchAirportTaxi = async (icao: string) => {
     setTaxiLoading(true);
@@ -88,7 +102,14 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
   };
 
   useEffect(() => {
-    setSurfaceData(null);
+    const packedSync = getPackedAirfieldSync(selectedIcao);
+    setSurfaceData(packedSync);
+    if (!packedSync) {
+      void loadAirfieldsPack().then((pack) => {
+        const hit = pack.get(selectedIcao.toUpperCase());
+        if (hit) setSurfaceData((prev) => prev ?? hit);
+      });
+    }
     fetchAirportTaxi(selectedIcao);
     const id = window.setInterval(() => fetchAirportTaxi(selectedIcao), 10000);
     return () => clearInterval(id);
@@ -234,7 +255,8 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
     let autoApronIdx = 1;
     for (const ap of apronItems) {
       if (ap.coords.length < 3) continue;
-      L.polygon(ap.coords, {
+      const apHoles = 'holes' in ap && Array.isArray(ap.holes) && ap.holes.length > 0 ? ap.holes : null;
+      L.polygon(apHoles ? [ap.coords, ...apHoles] : ap.coords, {
         color: 'rgba(250, 204, 21, 0.3)',
         weight: 0.9,
         fillColor: theme === 'dark' ? '#0f141e' : '#334155',
@@ -271,11 +293,11 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
       }
     }
 
-    // 2. Airport Terminals & Concourses
+    // 2. Airport Terminals & Concourses (with courtyard holes)
     const termSeen = new Set<string>();
     for (const term of surfaceData?.terminals ?? []) {
       if (term.coords.length < 3) continue;
-      L.polygon(term.coords, {
+      L.polygon(term.holes?.length ? [term.coords, ...term.holes] : term.coords, {
         color: theme === 'dark' ? 'rgba(56, 189, 248, 0.65)' : 'rgba(14, 165, 233, 0.85)',
         weight: 1.3,
         fillColor: theme === 'dark' ? '#1a2538' : '#3b4a62',
@@ -493,22 +515,70 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
         const numPos = offsetM(pt[0], pt[1], endBrg, 88, 0);
         const normDeg = ((endBrg % 360) + 360) % 360;
         const uprightDeg = normDeg > 90 && normDeg < 270 ? normDeg - 180 : normDeg;
+        const rwyWind = computeRunwayWind(normDeg, nearestMetar);
+        const favored = Boolean(rwyWind?.favored);
+        const windChipHtml = rwyWind
+          ? (() => {
+              const rotArrow = rwyWind.windDirDeg != null ? (rwyWind.windDirDeg + 180) % 360 : 0;
+              const arrowSvg =
+                rwyWind.windDirDeg != null && !rwyWind.isCalm
+                  ? `<svg width="11" height="11" viewBox="0 0 12 12" style="transform:rotate(${rotArrow}deg);flex-shrink:0;"><path d="M6 1v8M6 9l-2.6-2.8M6 9l2.6-2.8" stroke="${favored ? '#4ADE80' : '#38BDF8'}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`
+                  : '';
+              return `<div style="margin-top:2px;display:inline-flex;align-items:center;gap:3px;padding:1px 5px;border-radius:4px;background:${
+                favored ? 'rgba(6, 78, 59, 0.9)' : 'rgba(15, 23, 42, 0.88)'
+              };border:1px solid ${favored ? 'rgba(74, 222, 128, 0.7)' : 'rgba(56, 189, 248, 0.45)'};color:${
+                favored ? '#BBF7D0' : '#E2E8F0'
+              };font-family:'JetBrains Mono',monospace;font-size:8.5px;font-weight:700;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.45);">${arrowSvg}<span>${rwyWind.shortLabel}</span><span style="opacity:0.85;">${rwyWind.componentLabel}</span></div>`;
+            })()
+          : '';
+
+        if (favored) {
+          L.circleMarker(pt, {
+            radius: 7,
+            color: '#4ADE80',
+            weight: 1.5,
+            fillColor: '#22C55E',
+            fillOpacity: 0.25,
+            interactive: false,
+          }).addTo(layer);
+        }
+
         L.marker(numPos, {
           interactive: false,
           icon: L.divIcon({
             className: 'skydeck-runway-num',
-            iconSize: [34, 16],
-            iconAnchor: [17, 8],
-            html: `<span style="display:inline-block;font-family:'JetBrains Mono',monospace;font-size:10px;font-weight:800;color:${
-              isSfo ? '#D1FAE5' : '#FFFFFF'
-            };text-shadow:0 0 4px #000,0 1px 4px #000;transform:rotate(${Math.round(uprightDeg)}deg);">${numLbl}</span>`,
+            iconSize: [144, 34],
+            iconAnchor: [72, 12],
+            html: `<div style="display:flex;flex-direction:column;align-items:center;pointer-events:none;"><span style="display:inline-block;font-family:'JetBrains Mono',monospace;font-size:10px;font-weight:800;color:${
+              favored ? '#86EFAC' : isSfo ? '#D1FAE5' : '#FFFFFF'
+            };text-shadow:0 0 4px #000,0 1px 4px #000;transform:rotate(${Math.round(uprightDeg)}deg);">${numLbl}</span>${windChipHtml}</div>`,
           }),
         }).addTo(layer);
       };
       drawNum(threshA, brg, aLbl);
       drawNum(threshB, revBrg, bLbl);
     }
-  }, [segments, surfaceData, selectedIcao, theme]);
+
+    // Airfield METAR Windsock marker near primary runway / ARP
+    if (nearestMetar) {
+      const sockWind = computeRunwayWind(0, nearestMetar);
+      if (sockWind) {
+        const sockLat = airportSpec.lat + 0.0022;
+        const sockLon = airportSpec.lon + 0.0026;
+        const pointDeg = sockWind.windDirDeg != null ? (sockWind.windDirDeg + 180) % 360 : 90;
+        const m = L.marker([sockLat, sockLon], {
+          interactive: true,
+          icon: L.divIcon({
+            className: 'skydeck-windsock',
+            iconSize: [110, 26],
+            iconAnchor: [16, 13],
+            html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:4px;background:rgba(15,23,42,0.88);border:1px solid rgba(249,115,22,0.7);color:#FED7AA;font-family:'JetBrains Mono',monospace;font-size:9px;font-weight:700;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.5);"><span style="display:inline-block;width:12px;height:6px;background:repeating-linear-gradient(90deg,#F97316 0 3px,#FFFFFF 3px 6px);transform:rotate(${pointDeg}deg);border-radius:1px 4px 4px 1px;"></span><span>${sockWind.stationIcao}${sockWind.isExactStation ? '' : `(${sockWind.distanceNm}nm)`} ${sockWind.shortLabel}</span></div>`,
+          }),
+        }).addTo(layer);
+        m.bindTooltip(nearestMetar.weather.rawMetar || `Nearest METAR ${sockWind.stationIcao}`, {direction: 'top'});
+      }
+    }
+  }, [segments, surfaceData, selectedIcao, theme, nearestMetar, airportSpec.lat, airportSpec.lon]);
 
   useEffect(() => {
     const layer = taxiPlaneRef.current;
@@ -602,7 +672,14 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
                 <Separator orientation="vertical" className="h-3.5" />
                 <span className="inline-flex items-center gap-1.5">
                   <Badge variant="secondary">{airportWx.flightCategory}</Badge>
-                  {airportWx.windDirDeg ?? 'VRB'}°/{airportWx.windSpeedKts}kt
+                  {airportWx.windSpeedKts === 0
+                    ? 'CALM'
+                    : `${airportWx.windDirDeg != null ? `${String(Math.round(airportWx.windDirDeg)).padStart(3, '0')}°` : 'VRB'}/${airportWx.windSpeedKts}${airportWx.windGustKts ? `G${airportWx.windGustKts}` : ''}kt`}
+                  {!nearestMetar?.isExact && (
+                    <span className="text-[10px] text-amber-400">
+                      (Nearest: {airportWx.icao} · {nearestMetar?.distanceNm}nm)
+                    </span>
+                  )}
                 </span>
               </>
             )}
@@ -654,9 +731,13 @@ export const TaxiAcarsView: React.FC<TaxiAcarsViewProps> = ({
                         {String(Math.round(f.trueTrackDeg)).padStart(3, '0')}°
                       </TableCell>
                       <TableCell className="text-right">
-                        <Button variant="link" size="sm" onClick={() => onInspectFlight(f)}>
+                        <Button
+                          variant="link"
+                          size="sm"
+                          onClick={() => (onOpenCockpit ? onOpenCockpit(f) : onInspectFlight(f))}
+                        >
                           <Plane className="w-3.5 h-3.5" />
-                          3D Deck
+                          Cockpit
                         </Button>
                       </TableCell>
                     </TableRow>

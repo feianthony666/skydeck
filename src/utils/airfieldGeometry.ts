@@ -3,6 +3,7 @@ import type {
   AirfieldPolygonFeature,
   AirfieldStandFeature,
   AirfieldSurfaceGate,
+  AirportWeather,
   TaxiwaySegment,
 } from '../types/aviation';
 
@@ -45,12 +46,15 @@ export const GLOBAL_OVERPASS_MIRRORS = [
 ];
 
 export function buildOverpassAirfieldQuery(lat: number, lon: number): string {
-  const s = (lat - 0.055).toFixed(4);
-  const w = (lon - 0.080).toFixed(4);
-  const n = (lat + 0.055).toFixed(4);
-  const e = (lon + 0.080).toFixed(4);
+  const cosLat = Math.max(0.25, Math.cos((lat * Math.PI) / 180));
+  const dLat = 0.085;
+  const dLon = Math.min(0.22, 0.085 / cosLat);
+  const s = (lat - dLat).toFixed(4);
+  const w = (lon - dLon).toFixed(4);
+  const n = (lat + dLat).toFixed(4);
+  const e = (lon + dLon).toFixed(4);
   const bbox = `${s},${w},${n},${e}`;
-  return `[out:json][timeout:14];(way["aeroway"~"^(runway|taxiway|taxilane|apron|terminal|parking_position|holding_position|displaced_threshold|stopway)$"](${bbox});relation["aeroway"~"^(apron|terminal)$"](${bbox});way["building"="terminal"](${bbox});relation["building"="terminal"](${bbox});node["aeroway"~"^(gate|parking_position|terminal|holding_position|displaced_threshold)$"](${bbox}););out geom qt;`;
+  return `[out:json][timeout:18];(way["aeroway"~"^(runway|taxiway|taxilane|apron|terminal|concourse|hangar|parking_position|holding_position|displaced_threshold|stopway)$"](${bbox});relation["aeroway"~"^(apron|terminal|concourse)$"](${bbox});way["building"~"^(terminal|concourse|hangar)$"](${bbox});relation["building"~"^(terminal|concourse|hangar)$"](${bbox});node["aeroway"~"^(gate|parking_position|terminal|holding_position|displaced_threshold)$"](${bbox}););out geom qt;`;
 }
 
 function cleanTaxiwayRef(raw?: string): string | undefined {
@@ -78,53 +82,150 @@ export function polygonCentroid(coords: Array<[number, number]>): [number, numbe
   return [sumLat / Math.max(1, count), sumLon / Math.max(1, count)];
 }
 
-function stitchOuterRings(members: OverpassRelationMember[]): Array<Array<[number, number]>> {
-  const rawSegs: Array<Array<[number, number]>> = [];
-  for (const m of members) {
-    if (m.role && m.role !== 'outer') continue;
-    if (!Array.isArray(m.geometry) || m.geometry.length < 2) continue;
-    const pts: Array<[number, number]> = m.geometry
-      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon))
-      .map((p) => [p.lat, p.lon]);
-    if (pts.length >= 2) rawSegs.push(pts);
+function dedupeRingCoords(pts: Array<[number, number]>): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (const pt of pts) {
+    const prev = out[out.length - 1];
+    if (!prev || Math.abs(prev[0] - pt[0]) > 1e-7 || Math.abs(prev[1] - pt[1]) > 1e-7) {
+      out.push(pt);
+    }
   }
-  if (rawSegs.length === 0) return [];
+  if (
+    out.length > 2 &&
+    Math.abs(out[0][0] - out[out.length - 1][0]) < 1e-7 &&
+    Math.abs(out[0][1] - out[out.length - 1][1]) < 1e-7
+  ) {
+    out.pop();
+  }
+  return out;
+}
 
+function stitchWaySegments(
+  rawSegs: Array<Array<[number, number]>>,
+): Array<Array<[number, number]>> {
+  if (rawSegs.length === 0) return [];
   const rings: Array<Array<[number, number]>> = [];
-  const used = new Array(rawSegs.length).fill(false);
-  const closeEnough = (a: [number, number], b: [number, number]) =>
-    Math.abs(a[0] - b[0]) < 1e-5 && Math.abs(a[1] - b[1]) < 1e-5;
+  const used = new Array<boolean>(rawSegs.length).fill(false);
+  const closeDistSq = (a: [number, number], b: [number, number]) =>
+    (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]);
+  const tolSq = 4e-5 * 4e-5; // ~4.4m endpoint snap
 
   for (let i = 0; i < rawSegs.length; i++) {
     if (used[i]) continue;
     used[i] = true;
     const chain = [...rawSegs[i]];
     let extended = true;
-    while (extended && !closeEnough(chain[0], chain[chain.length - 1])) {
+    while (extended && closeDistSq(chain[0], chain[chain.length - 1]) > tolSq) {
       extended = false;
+      const head = chain[0];
       const tail = chain[chain.length - 1];
+      let bestIdx = -1;
+      let bestMode: 'tail-head' | 'tail-tail' | 'head-tail' | 'head-head' | null = null;
+      let bestD2 = tolSq;
+
       for (let j = 0; j < rawSegs.length; j++) {
         if (used[j]) continue;
         const cand = rawSegs[j];
-        if (closeEnough(tail, cand[0])) {
-          chain.push(...cand.slice(1));
-          used[j] = true;
-          extended = true;
-          break;
+        const c0 = cand[0];
+        const c1 = cand[cand.length - 1];
+        const dTH = closeDistSq(tail, c0);
+        if (dTH <= bestD2) {
+          bestD2 = dTH;
+          bestIdx = j;
+          bestMode = 'tail-head';
         }
-        if (closeEnough(tail, cand[cand.length - 1])) {
+        const dTT = closeDistSq(tail, c1);
+        if (dTT <= bestD2) {
+          bestD2 = dTT;
+          bestIdx = j;
+          bestMode = 'tail-tail';
+        }
+        const dHT = closeDistSq(head, c1);
+        if (dHT <= bestD2) {
+          bestD2 = dHT;
+          bestIdx = j;
+          bestMode = 'head-tail';
+        }
+        const dHH = closeDistSq(head, c0);
+        if (dHH <= bestD2) {
+          bestD2 = dHH;
+          bestIdx = j;
+          bestMode = 'head-head';
+        }
+      }
+
+      if (bestIdx >= 0 && bestMode) {
+        const cand = rawSegs[bestIdx];
+        used[bestIdx] = true;
+        extended = true;
+        if (bestMode === 'tail-head') {
+          chain.push(...cand.slice(1));
+        } else if (bestMode === 'tail-tail') {
           chain.push(...[...cand].reverse().slice(1));
-          used[j] = true;
-          extended = true;
-          break;
+        } else if (bestMode === 'head-tail') {
+          chain.unshift(...cand.slice(0, -1));
+        } else {
+          chain.unshift(...[...cand].reverse().slice(0, -1));
         }
       }
     }
-    if (chain.length >= 3) {
-      rings.push(chain);
+
+    const gapDeg = Math.hypot(
+      chain[0][0] - chain[chain.length - 1][0],
+      chain[0][1] - chain[chain.length - 1][1],
+    );
+    // Reject broken open multipolygon chords >250m so diagonal triangles never slice across runways
+    if (gapDeg > 0.0025) continue;
+    const clean = dedupeRingCoords(chain);
+    if (clean.length >= 3) {
+      rings.push(clean);
     }
   }
   return rings;
+}
+
+function pointInRing(pt: [number, number], ring: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][1];
+    const yi = ring[i][0];
+    const xj = ring[j][1];
+    const yj = ring[j][0];
+    const intersect =
+      yi > pt[0] !== yj > pt[0] &&
+      pt[1] < ((xj - xi) * (pt[0] - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function stitchMultiPolygonMembers(members: OverpassRelationMember[]): Array<{
+  outer: Array<[number, number]>;
+  holes: Array<Array<[number, number]>>;
+}> {
+  const outerSegs: Array<Array<[number, number]>> = [];
+  const innerSegs: Array<Array<[number, number]>> = [];
+  for (const m of members) {
+    if (!Array.isArray(m.geometry) || m.geometry.length < 2) continue;
+    const pts: Array<[number, number]> = m.geometry
+      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon))
+      .map((p) => [p.lat, p.lon]);
+    if (pts.length < 2) continue;
+    if (m.role === 'inner') innerSegs.push(pts);
+    else if (!m.role || m.role === 'outer') outerSegs.push(pts);
+  }
+  const outers = stitchWaySegments(outerSegs);
+  const inners = stitchWaySegments(innerSegs);
+  const result = outers.map((outer) => ({
+    outer,
+    holes: [] as Array<Array<[number, number]>>,
+  }));
+  for (const hole of inners) {
+    const c = polygonCentroid(hole);
+    const owner = result.find((r) => pointInRing(c, r.outer));
+    if (owner) owner.holes.push(hole);
+  }
+  return result;
 }
 
 function bearingDeg(p1: [number, number], p2: [number, number]): number {
@@ -412,49 +513,83 @@ export function parseOverpassAirfieldElements(elements: OverpassElement[]): {
           ref: (tags.ref || tags.name || '').trim() || undefined,
           coords,
         });
-      } else if (aw === 'apron' && coords.length >= 3) {
-        aprons.push(coords);
-        labeledAprons.push({
-          id: `apron-${el.id}`,
-          ref: tags.ref?.trim() || undefined,
-          name: tags.name?.trim() || undefined,
-          coords,
-          center: polygonCentroid(coords),
-        });
-      } else if ((aw === 'terminal' || bld === 'terminal') && coords.length >= 3) {
-        terminals.push({
-          id: `term-${el.id}`,
-          ref: tags.ref?.trim() || undefined,
-          name: (tags.name || tags.ref || '').trim() || undefined,
-          coords,
-          center: polygonCentroid(coords),
-        });
+      }
+      const isTerminalLike =
+        aw === 'terminal' ||
+        aw === 'concourse' ||
+        aw === 'hangar' ||
+        bld === 'terminal' ||
+        bld === 'concourse' ||
+        bld === 'hangar';
+      const buildingKind: AirfieldPolygonFeature['buildingKind'] =
+        aw === 'hangar' || bld === 'hangar'
+          ? 'hangar'
+          : aw === 'concourse' || bld === 'concourse'
+            ? 'concourse'
+            : 'terminal';
+
+      if (aw === 'apron' && coords.length >= 3) {
+        const cleanApron = dedupeRingCoords(coords);
+        if (cleanApron.length >= 3) {
+          aprons.push(cleanApron);
+          labeledAprons.push({
+            id: `apron-${el.id}`,
+            ref: tags.ref?.trim() || undefined,
+            name: tags.name?.trim() || undefined,
+            coords: cleanApron,
+            center: polygonCentroid(cleanApron),
+          });
+        }
+      } else if (isTerminalLike && coords.length >= 3) {
+        const cleanTerm = dedupeRingCoords(coords);
+        if (cleanTerm.length >= 3) {
+          terminals.push({
+            id: `term-${el.id}`,
+            ref: tags.ref?.trim() || undefined,
+            name: (tags.name || tags.ref || '').trim() || undefined,
+            buildingKind,
+            coords: cleanTerm,
+            center: polygonCentroid(cleanTerm),
+          });
+        }
       }
       continue;
     }
 
     if (el.type === 'relation' && Array.isArray(el.members)) {
-      const rings = stitchOuterRings(el.members);
-      if (rings.length === 0) continue;
+      const polygons = stitchMultiPolygonMembers(el.members);
+      if (polygons.length === 0) continue;
+      const isTerminalRel =
+        aw === 'terminal' ||
+        aw === 'concourse' ||
+        bld === 'terminal' ||
+        bld === 'concourse' ||
+        bld === 'hangar';
+      const relKind: AirfieldPolygonFeature['buildingKind'] =
+        bld === 'hangar' ? 'hangar' : aw === 'concourse' || bld === 'concourse' ? 'concourse' : 'terminal';
+
       if (aw === 'apron') {
-        rings.forEach((ring, idx) => {
-          aprons.push(ring);
+        polygons.forEach((poly, idx) => {
+          aprons.push(poly.outer);
           labeledAprons.push({
             id: `apron-rel-${el.id}-${idx}`,
             ref: tags.ref?.trim() || undefined,
             name: tags.name?.trim() || undefined,
-            coords: ring,
-            center: polygonCentroid(ring),
+            coords: poly.outer,
+            ...(poly.holes.length > 0 ? {holes: poly.holes} : {}),
+            center: polygonCentroid(poly.outer),
           });
         });
-      } else if (aw === 'terminal' || bld === 'terminal') {
-        rings.forEach((ring, idx) => {
+      } else if (isTerminalRel) {
+        polygons.forEach((poly, idx) => {
           terminals.push({
             id: `term-rel-${el.id}-${idx}`,
             ref: tags.ref?.trim() || undefined,
             name: (tags.name || tags.ref || '').trim() || undefined,
-            coords: ring,
-            center: polygonCentroid(ring),
+            buildingKind: relKind,
+            coords: poly.outer,
+            ...(poly.holes.length > 0 ? {holes: poly.holes} : {}),
+            center: polygonCentroid(poly.outer),
           });
         });
       }
@@ -778,4 +913,131 @@ export function buildCuratedSeedSurface(icao: string): TaxiwaySegment[] {
     })),
   );
 }
+
+export interface NearestMetarResult {
+  weather: AirportWeather;
+  isExact: boolean;
+  distanceNm: number;
+}
+
+function haversineNm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * toRad;
+  const dLon = (lon2 - lon1) * toRad;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * 3440.065 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+/**
+ * Resolves exact METAR for an ICAO/IATA station, falling back to the nearest METAR station
+ * within maxDistNm (default 180 NM) when exact station weather is absent or missing wind.
+ */
+export function findNearestMetarWeather(
+  icao: string | undefined,
+  lat: number,
+  lon: number,
+  airportsWeather: AirportWeather[],
+  maxDistNm = 180,
+): NearestMetarResult | null {
+  if (!airportsWeather || airportsWeather.length === 0) return null;
+  const clean = (icao || '').trim().toUpperCase();
+  if (clean) {
+    const exact = airportsWeather.find(
+      (w) => w.icao.toUpperCase() === clean || w.iata?.toUpperCase() === clean,
+    );
+    if (exact && (exact.rawMetar || Number.isFinite(exact.windSpeedKts))) {
+      return {weather: exact, isExact: true, distanceNm: 0};
+    }
+  }
+  let best: AirportWeather | null = null;
+  let bestDist = maxDistNm;
+  for (const w of airportsWeather) {
+    if (!Number.isFinite(w.lat) || !Number.isFinite(w.lon)) continue;
+    if (!w.rawMetar && !Number.isFinite(w.windSpeedKts)) continue;
+    const dist = haversineNm(lat, lon, w.lat, w.lon);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = w;
+    }
+  }
+  return best ? {weather: best, isExact: false, distanceNm: Math.round(bestDist)} : null;
+}
+
+export interface RunwayWindComponent {
+  stationIcao: string;
+  isExactStation: boolean;
+  distanceNm: number;
+  isCalm: boolean;
+  isVariable: boolean;
+  windDirDeg: number | null;
+  windSpeedKts: number;
+  windGustKts: number | null;
+  /** Positive = headwind, negative = tailwind */
+  headwindKts: number;
+  /** Magnitude in kts */
+  crosswindKts: number;
+  crosswindSide: 'L' | 'R' | 'CALM';
+  favored: boolean;
+  shortLabel: string;
+  componentLabel: string;
+}
+
+/**
+ * Computes wind direction, speed, gust, headwind and crosswind relative to runway landing/departure heading.
+ */
+export function computeRunwayWind(
+  runwayHeadingDeg: number,
+  metar: NearestMetarResult | null,
+): RunwayWindComponent | null {
+  if (!metar) return null;
+  const wx = metar.weather;
+  const spd = Math.max(0, Math.round(wx.windSpeedKts || 0));
+  const gust = wx.windGustKts != null && wx.windGustKts > spd ? Math.round(wx.windGustKts) : null;
+  const dir = wx.windDirDeg != null && Number.isFinite(wx.windDirDeg) ? Math.round(((wx.windDirDeg % 360) + 360) % 360) : null;
+  const isCalm = spd === 0;
+  const isVariable = !isCalm && dir === null;
+
+  let headwindKts = 0;
+  let crosswindKts = 0;
+  let crosswindSide: 'L' | 'R' | 'CALM' = 'CALM';
+
+  if (!isCalm && dir !== null) {
+    const relRad = ((dir - runwayHeadingDeg) * Math.PI) / 180;
+    headwindKts = Math.round(spd * Math.cos(relRad));
+    const signedCross = spd * Math.sin(relRad);
+    crosswindKts = Math.round(Math.abs(signedCross));
+    crosswindSide = crosswindKts === 0 ? 'CALM' : signedCross > 0 ? 'R' : 'L';
+  }
+
+  const dirStr = isCalm ? 'CALM' : isVariable ? 'VRB' : `${String(dir).padStart(3, '0')}°`;
+  const shortLabel = isCalm
+    ? 'CALM'
+    : `${dirStr}/${spd}${gust ? `G${gust}` : ''}kt`;
+
+  const componentLabel = isCalm
+    ? '0kt'
+    : isVariable
+      ? `VRB ${spd}kt`
+      : `${headwindKts >= 0 ? 'HW' : 'TW'}${headwindKts >= 0 ? '+' : ''}${headwindKts} · XW${crosswindKts}${crosswindSide === 'CALM' ? '' : crosswindSide}`;
+
+  return {
+    stationIcao: wx.icao,
+    isExactStation: metar.isExact,
+    distanceNm: metar.distanceNm,
+    isCalm,
+    isVariable,
+    windDirDeg: dir,
+    windSpeedKts: spd,
+    windGustKts: gust,
+    headwindKts,
+    crosswindKts,
+    crosswindSide,
+    favored: !isCalm && !isVariable && headwindKts >= 2,
+    shortLabel,
+    componentLabel,
+  };
+}
+
 
