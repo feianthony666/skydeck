@@ -43,6 +43,15 @@ export function mercatorScaleAtLat(lat: number): number {
   return 1 / Math.max(0.18, Math.cos(rad));
 }
 
+export function wrapDeltaMx(dmx: number): number {
+  const r = ((dmx % 1) + 1) % 1;
+  return r > 0.5 ? r - 1 : r;
+}
+
+export function shortestWrappedX(lonDeg: number, anchorMx: number): number {
+  return wrapDeltaMx(lonToMx(lonDeg) - anchorMx) * MERCATOR_WORLD_M;
+}
+
 export type BasemapVariant = 'maptiler-light' | 'maptiler-dark';
 
 interface SemanticTileGpuAsset {
@@ -186,6 +195,15 @@ export class GpuTileManager {
 
   public getGroup(): THREE.Group {
     return this.group;
+  }
+
+  public getMvtTileIfReady(z: number, x: number, y: number): ParsedMvtTile | null {
+    const n = 1 << z;
+    if (y < 0 || y >= n) return null;
+    const wx = ((x % n) + n) % n;
+    const entry = this.mvtCache.get(`${z}|${wx}|${y}`);
+    if (entry && entry.status === 'ready' && entry.tile) return entry.tile;
+    return null;
   }
 
   private applyThemeToSharedUniforms(style: BasemapVariant) {
@@ -604,13 +622,15 @@ export class GpuTileManager {
     const neededTerrainKeys = new Set<string>();
     const neededRibbonKeys = new Set<string>();
     const neededRadarKeys = new Set<string>();
+    // Keep centerMx unwrapped relative to anchorMx across the antimeridian seam so horizontal tile copies never jump!
+    const effCenterMx = anchorMx + wrapDeltaMx(centerMx - anchorMx);
 
     // A) Vector Basemap (Terrain Mask + Crisp GPU Extruded Vector Ribbons)
     {
       const z = baseZ;
       const n = 1 << z;
-      const txMin = Math.floor((centerMx - halfSpanX) * n) - 1;
-      const txMax = Math.floor((centerMx + halfSpanX) * n) + 1;
+      const txMin = Math.floor((effCenterMx - halfSpanX) * n) - 1;
+      const txMax = Math.floor((effCenterMx + halfSpanX) * n) + 1;
       const tyMin = Math.max(0, Math.floor((centerMy - halfSpanY) * n) - 1);
       const tyMax = Math.min(n - 1, Math.floor((centerMy + halfSpanY) * n) + 1);
       const tileSizeWorld = MERCATOR_WORLD_M / n;
@@ -908,8 +928,8 @@ export class GpuTileManager {
     for (const lyr of radarLayers) {
       const z = lyr.z;
       const n = 1 << z;
-      const txMin = Math.floor((centerMx - halfSpanX) * n) - 1;
-      const txMax = Math.floor((centerMx + halfSpanX) * n) + 1;
+      const txMin = Math.floor((effCenterMx - halfSpanX) * n) - 1;
+      const txMax = Math.floor((effCenterMx + halfSpanX) * n) + 1;
       const tyMin = Math.max(0, Math.floor((centerMy - halfSpanY) * n) - 1);
       const tyMax = Math.min(n - 1, Math.floor((centerMy + halfSpanY) * n) + 1);
       const tileSizeWorld = MERCATOR_WORLD_M / n;

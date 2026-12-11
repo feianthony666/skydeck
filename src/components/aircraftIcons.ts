@@ -184,68 +184,73 @@ export function buildFr24AircraftSvg(
   fill: string,
   stroke: string,
 ): string {
-  const sw = size >= 24 ? '1.35' : '1.5';
+  const sw = size >= 24 ? '1.3' : '1.45';
 
   switch (model) {
     case 'a380':
-      // Massive double-deck widebody, 4 engine pods, very broad wingspan
+      // Massive double-deck widebody, 4 engine pods, curved wing roots & upper-deck cockpit visor
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 1.5C17.2 1.5 18.2 3.8 18.2 7.2V11.2L30 17.5V19.6L18.2 17.2V24.6L22.5 27.8V29.6L16 28.2L9.5 29.6V27.8L13.8 24.6V17.2L2 19.6V17.5L13.8 11.2V7.2C13.8 3.8 14.8 1.5 16 1.5Z"/>
-        <ellipse cx="9" cy="14.2" rx="1" ry="1.8" fill="${stroke}" stroke="none"/>
-        <ellipse cx="5.4" cy="16" rx="0.9" ry="1.6" fill="${stroke}" stroke="none"/>
-        <ellipse cx="23" cy="14.2" rx="1" ry="1.8" fill="${stroke}" stroke="none"/>
-        <ellipse cx="26.6" cy="16" rx="0.9" ry="1.6" fill="${stroke}" stroke="none"/>
+        <path d="M16 1.2C17.4 1.2 18.4 3.6 18.4 7.2V10.6L30.2 17.4V19.6L18.4 17.1V24.6L22.8 27.9V29.7L16 28.2L9.2 29.7V27.9L13.6 24.6V17.1L1.8 19.6V17.4L13.6 10.6V7.2C13.6 3.6 14.6 1.2 16 1.2Z"/>
+        <path d="M14.4 4.2Q16 3.4 17.6 4.2" fill="none" stroke="${stroke}" stroke-width="1.2" stroke-linecap="round"/>
+        <ellipse cx="9" cy="14" rx="1.05" ry="1.85" fill="${stroke}" stroke="none"/>
+        <ellipse cx="5.2" cy="15.9" rx="0.95" ry="1.65" fill="${stroke}" stroke="none"/>
+        <ellipse cx="23" cy="14" rx="1.05" ry="1.85" fill="${stroke}" stroke="none"/>
+        <ellipse cx="26.8" cy="15.9" rx="0.95" ry="1.65" fill="${stroke}" stroke="none"/>
       </svg>`;
 
     case 'heavy4':
-      // Long sleek 4-engine quadjet (B747 / A340)
+      // Long sleek 4-engine quadjet (B747 / A340) with raked tips & upper-deck cockpit visor
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 1.2L17.6 5.5V11.6L29.5 18.8V20.8L17.6 17.4V25.2L21.8 28.4V30L16 28.6L10.2 30V28.4L14.4 25.2V17.4L2.5 20.8V18.8L14.4 11.6V5.5L16 1.2Z"/>
-        <rect x="8.8" y="13.8" width="1.6" height="3" rx="0.6" fill="${stroke}" stroke="none"/>
-        <rect x="5" y="16" width="1.4" height="2.6" rx="0.6" fill="${stroke}" stroke="none"/>
-        <rect x="21.6" y="13.8" width="1.6" height="3" rx="0.6" fill="${stroke}" stroke="none"/>
-        <rect x="25.6" y="16" width="1.4" height="2.6" rx="0.6" fill="${stroke}" stroke="none"/>
+        <path d="M16 1.0C17.1 1.6 17.7 3.8 17.7 6.8V11.4L29.8 18.9V20.8L17.7 17.3V25.2L22 28.4V30L16 28.6L10 30V28.4L14.3 25.2V17.3L2.2 20.8V18.9L14.3 11.4V6.8C14.3 3.8 14.9 1.6 16 1.0Z"/>
+        <path d="M14.6 4.1Q16 3.3 17.4 4.1" fill="none" stroke="${stroke}" stroke-width="1.15" stroke-linecap="round"/>
+        <rect x="8.8" y="13.7" width="1.6" height="3.1" rx="0.7" fill="${stroke}" stroke="none"/>
+        <rect x="4.9" y="15.9" width="1.4" height="2.7" rx="0.6" fill="${stroke}" stroke="none"/>
+        <rect x="21.6" y="13.7" width="1.6" height="3.1" rx="0.7" fill="${stroke}" stroke="none"/>
+        <rect x="25.7" y="15.9" width="1.4" height="2.7" rx="0.6" fill="${stroke}" stroke="none"/>
       </svg>`;
 
     case 'widebody':
-      // Large twin-engine widebody (B777 / B787 / A350 / A330)
+      // Large twin-engine widebody (B777 / B787 / A350 / A330) with raked wingtips & twin high-bypass nacelles
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 1.4C17.1 1.4 17.8 3.6 17.8 6.8V11.8L29.4 18.2V20.2L17.8 17.1V25L21.8 28.2V29.8L16 28.5L10.2 29.8V28.2L14.2 25V17.1L2.6 20.2V18.2L14.2 11.8V6.8C14.2 3.6 14.9 1.4 16 1.4Z"/>
-        <ellipse cx="10.2" cy="14.1" rx="1.15" ry="2.1" fill="${stroke}" stroke="none"/>
-        <ellipse cx="21.8" cy="14.1" rx="1.15" ry="2.1" fill="${stroke}" stroke="none"/>
+        <path d="M16 1.2C17.2 1.2 17.9 3.6 17.9 6.8V11.5L29.7 18.4V20.2L17.9 17.0V25.0L22 28.2V29.8L16 28.5L10 29.8V28.2L14.1 25.0V17.0L2.3 20.2V18.4L14.1 11.5V6.8C14.1 3.6 14.8 1.2 16 1.2Z"/>
+        <path d="M14.7 3.9Q16 3.1 17.3 3.9" fill="none" stroke="${stroke}" stroke-width="1.15" stroke-linecap="round"/>
+        <ellipse cx="10.2" cy="14.0" rx="1.2" ry="2.2" fill="${stroke}" stroke="none"/>
+        <ellipse cx="21.8" cy="14.0" rx="1.2" ry="2.2" fill="${stroke}" stroke="none"/>
       </svg>`;
 
     case 'rearjet':
       // Rear-mounted twinjet with swept T-tail (CRJ / ERJ / MD80 / C909)
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 2.5C16.9 2.5 17.4 4.4 17.4 7V13.4L27.4 18.6V20.4L17.4 17.8V22.8L20 23.4V25.2L17.4 25.1V26.4L21 29.1V30.4L16 29.4L11 30.4V29.1L14.6 26.4V25.1L12 25.2V23.4L14.6 22.8V17.8L4.6 20.4V18.6L14.6 13.4V7C14.6 4.4 15.1 2.5 16 2.5Z"/>
+        <path d="M16 2.3C16.9 2.3 17.4 4.3 17.4 7V13.2L27.5 18.6V20.4L17.4 17.7V22.7L20.1 23.4V25.2L17.4 25.1V26.4L21.1 29.1V30.4L16 29.4L10.9 30.4V29.1L14.6 26.4V25.1L11.9 25.2V23.4L14.6 22.7V17.7L4.5 20.4V18.6L14.6 13.2V7C14.6 4.3 15.1 2.3 16 2.3Z"/>
+        <path d="M14.9 4.7Q16 4.1 17.1 4.7" fill="none" stroke="${stroke}" stroke-width="1.05" stroke-linecap="round"/>
       </svg>`;
 
     case 'bizjet':
       // Sleek pointed business jet with sharp wingtips & rear nacelles
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 2.2L17.2 6.8V14.2L26.5 19.2V20.7L17.2 18.1V22.8L19.4 23.5V25L17.2 24.9V26.8L20.4 29.4V30.5L16 29.4L11.6 30.5V29.4L14.8 26.8V24.9L12.6 25V23.5L14.8 22.8V18.1L5.5 20.7V19.2L14.8 14.2V6.8L16 2.2Z"/>
+        <path d="M16 2.0L17.2 6.8V14.0L26.6 19.1V20.7L17.2 18.0V22.8L19.5 23.5V25L17.2 24.9V26.8L20.4 29.4V30.5L16 29.4L11.6 30.5V29.4L14.8 26.8V24.9L12.5 25V23.5L14.8 22.8V18.0L5.4 20.7V19.1L14.8 14.0V6.8L16 2.0Z"/>
+        <path d="M15.1 4.8Q16 4.3 16.9 4.8" fill="none" stroke="${stroke}" stroke-width="1" stroke-linecap="round"/>
       </svg>`;
 
     case 'turboprop':
       // High-aspect straight wing twin turboprop with nacelles (ATR / Dash 8 / MA60)
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 2.8C16.9 2.8 17.5 4.8 17.5 7.5V12.2L29.5 13.4V15.8L17.5 16.4V25.4L21.8 28.4V29.8L16 28.7L10.2 29.8V28.4L14.5 25.4V16.4L2.5 15.8V13.4L14.5 12.2V7.5C14.5 4.8 15.1 2.8 16 2.8Z"/>
-        <rect x="9.6" y="10.6" width="1.7" height="3.2" rx="0.6" fill="${stroke}" stroke="none"/>
-        <rect x="20.7" y="10.6" width="1.7" height="3.2" rx="0.6" fill="${stroke}" stroke="none"/>
+        <path d="M16 2.7C16.9 2.7 17.5 4.8 17.5 7.5V12.1L29.6 13.4V15.8L17.5 16.4V25.4L21.9 28.4V29.8L16 28.7L10.1 29.8V28.4L14.5 25.4V16.4L2.4 15.8V13.4L14.5 12.1V7.5C14.5 4.8 15.1 2.7 16 2.7Z"/>
+        <rect x="9.5" y="10.5" width="1.75" height="3.3" rx="0.6" fill="${stroke}" stroke="none"/>
+        <rect x="20.75" y="10.5" width="1.75" height="3.3" rx="0.6" fill="${stroke}" stroke="none"/>
       </svg>`;
 
     case 'lightprop':
       // Classic single-engine Cessna/Piper light aircraft with straight high wing & nose prop
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <line x1="12" y1="3.4" x2="20" y2="3.4" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round"/>
+        <line x1="12" y1="3.3" x2="20" y2="3.3" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round"/>
         <path d="M16 4.2L17.2 7.4V11.2L29 12V15.4L17.2 15.6L16.8 25.2L20.5 27.6V29.2L16 28.4L11.5 29.2V27.6L15.2 25.2L14.8 15.6L3 15.4V12L14.8 11.2V7.4L16 4.2Z"/>
       </svg>`;
 
     case 'heli':
       // Helicopter fuselage + tailboom + 4-blade X rotor disc
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 6.5C18.4 6.5 19.6 9 19.6 12.5C19.6 15.6 18.2 17.5 17 18.2V26.5L19.5 28V29.5H12.5V28L15 26.5V18.2C13.8 17.5 12.4 15.6 12.4 12.5C12.4 9 13.6 6.5 16 6.5Z"/>
+        <path d="M16 6.4C18.4 6.4 19.6 9 19.6 12.5C19.6 15.6 18.2 17.5 17 18.2V26.5L19.5 28V29.5H12.5V28L15 26.5V18.2C13.8 17.5 12.4 15.6 12.4 12.5C12.4 9 13.6 6.4 16 6.4Z"/>
         <line x1="5.5" y1="4.5" x2="26.5" y2="21.5" stroke="${stroke}" stroke-width="2" stroke-linecap="round"/>
         <line x1="26.5" y1="4.5" x2="5.5" y2="21.5" stroke="${stroke}" stroke-width="2" stroke-linecap="round"/>
         <circle cx="16" cy="13" r="2.2" fill="${stroke}" stroke="none"/>
@@ -254,13 +259,15 @@ export function buildFr24AircraftSvg(
     case 'fighter':
       // Delta / swept supersonic fighter silhouette (F16 / F35 / J20 / Eurofighter)
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 1.5L17.8 8.5L27.8 18.5V21.5L18.4 19.5L18 24L22.2 28.2V30L17 28L16 29.5L15 28L9.8 30V28.2L14 24L13.6 19.5L4.2 21.5V18.5L14.2 8.5L16 1.5Z"/>
+        <path d="M16 1.4L17.8 8.5L27.9 18.5V21.5L18.4 19.5L18 24L22.2 28.2V30L17 28L16 29.5L15 28L9.8 30V28.2L14 24L13.6 19.5L4.1 21.5V18.5L14.2 8.5L16 1.4Z"/>
+        <ellipse cx="16" cy="7.6" rx="0.9" ry="2.2" fill="${stroke}" stroke="none"/>
       </svg>`;
 
     case 'milcargo':
       // Broad high-wing heavy military cargo / tanker (C17 / C130 / Y20 / KC135)
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 2.2C17.6 2.2 18.6 4.8 18.6 8.2V11.2L30.2 15.8V18.6L18.6 17.2V25.2L23.2 28.2V30L16 28.8L8.8 30V28.2L13.4 25.2V17.2L1.8 18.6V15.8L13.4 11.2V8.2C13.4 4.8 14.4 2.2 16 2.2Z"/>
+        <path d="M16 2.1C17.6 2.1 18.6 4.8 18.6 8.2V11.2L30.2 15.8V18.6L18.6 17.2V25.2L23.2 28.2V30L16 28.8L8.8 30V28.2L13.4 25.2V17.2L1.8 18.6V15.8L13.4 11.2V8.2C13.4 4.8 14.4 2.1 16 2.1Z"/>
+        <path d="M14.5 4.8Q16 4.1 17.5 4.8" fill="none" stroke="${stroke}" stroke-width="1.1" stroke-linecap="round"/>
         <rect x="8.4" y="12.2" width="1.6" height="2.8" rx="0.5" fill="${stroke}" stroke="none"/>
         <rect x="5" y="13.5" width="1.5" height="2.5" rx="0.5" fill="${stroke}" stroke="none"/>
         <rect x="22" y="12.2" width="1.6" height="2.8" rx="0.5" fill="${stroke}" stroke="none"/>
@@ -269,9 +276,12 @@ export function buildFr24AircraftSvg(
 
     case 'narrowbody':
     default:
-      // Classic FR24 narrowbody jetliner (A320 / B737 / C919 / B757)
+      // Classic FR24/VariFlight narrowbody jetliner (A320neo / B737 MAX / C919) with wingtip sharklets & visor
       return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round">
-        <path d="M16 2C16.9 2 17.5 4.2 17.5 7.4V12.2L28 17.8V19.7L17.5 16.9V24.8L21 27.6V29.3L16 28.1L11 29.3V27.6L14.5 24.8V16.9L4 19.7V17.8L14.5 12.2V7.4C14.5 4.2 15.1 2 16 2Z"/>
+        <path d="M16 1.8C17.0 1.8 17.6 4.1 17.6 7.3V12.0L28.2 17.8V19.7L17.6 16.8V24.8L21.1 27.6V29.3L16 28.1L10.9 29.3V27.6L14.4 24.8V16.8L3.8 19.7V17.8L14.4 12.0V7.3C14.4 4.1 15.0 1.8 16 1.8Z"/>
+        <path d="M14.8 4.4Q16 3.7 17.2 4.4" fill="none" stroke="${stroke}" stroke-width="1.1" stroke-linecap="round"/>
+        <ellipse cx="11.1" cy="14.2" rx="1.0" ry="1.8" fill="${stroke}" stroke="none"/>
+        <ellipse cx="20.9" cy="14.2" rx="1.0" ry="1.8" fill="${stroke}" stroke="none"/>
       </svg>`;
   }
 }

@@ -181,7 +181,7 @@ export interface AirportWeather {
   runways: RunwayCondition[];
 }
 
-export type HazardCategory = 'turbulence' | 'icing' | 'advisory';
+export type HazardCategory = 'turbulence' | 'icing' | 'advisory' | 'volcanic' | 'tfr';
 
 export interface SigmetHazard {
   id: string;
@@ -195,6 +195,46 @@ export interface SigmetHazard {
   rawText: string;
   coords: Array<[number, number]>;
   source: string;
+}
+
+export interface TfrRegion {
+  id: string;
+  notamId: string;
+  type: string;
+  facility: string;
+  state: string;
+  city?: string;
+  title: string;
+  description: string;
+  effectiveAt: string;
+  expiresAt: string;
+  floorFt: number | null;
+  ceilingFt: number | null;
+  centerLat: number;
+  centerLon: number;
+  coords: Array<[number, number]>;
+  source: string;
+}
+
+export interface SelectedMapRegion {
+  id: string;
+  kind: 'tfr' | 'volcano' | 'sigmet' | 'disruption' | 'sigwx' | 'fog' | 'atc';
+  categoryLabel: string;
+  title: string;
+  subtitle?: string;
+  severity: 'EXT' | 'HIGH' | 'MOD' | 'LOW' | 'INFO';
+  badgeText?: string;
+  colorHex: string;
+  centerLat: number;
+  centerLon: number;
+  zoomTarget?: number;
+  altitudeText?: string;
+  validFrom?: string;
+  validTo?: string;
+  rawText: string;
+  source: string;
+  externalUrl?: string;
+  metadata?: Array<{label: string; value: string}>;
 }
 
 export interface RainViewerMeta {
@@ -583,6 +623,15 @@ export interface WeatherHazardMarker {
   acType?: string;
   obsTime?: number;
   coords?: Array<[number, number]>;
+  region?: string;
+  observatory?: string;
+  alertLevel?: string;
+  colorCode?: string;
+  elevationM?: number;
+  validFrom?: string;
+  validTo?: string;
+  link?: string;
+  source?: string;
 }
 
 export interface WeatherLayersResponse {

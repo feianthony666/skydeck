@@ -479,6 +479,13 @@ export function get2DAircraftSpriteAtlas(maxAnisotropy: number): {
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(-fusW * 0.55, -36);
+        ctx.quadraticCurveTo(0, -39, fusW * 0.55, -36);
+        ctx.strokeStyle = '#0F172A';
+        ctx.lineWidth = 3.2;
+        ctx.stroke();
       }
       ctx.restore();
     });

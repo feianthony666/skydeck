@@ -594,6 +594,8 @@ export function buildGpuAirfieldGroup(
   const termFlatVerts: number[] = [];
   const termFlatEdgeSegs: number[] = [];
   const terminal3DVerts: number[] = [];
+  const terminalGlassVerts: number[] = [];
+  const terminalRoofVerts: number[] = [];
   const terminal3DEdgeSegs: number[] = [];
 
   const twyHaloVerts: number[] = [];
@@ -691,122 +693,7 @@ export function buildGpuAirfieldGroup(
     });
   }
 
-  // 2. Terminals & Concourses: crisp hole-aware flat 2D footprints + 3D extruded concourses & ATC tower
-  let firstTermPt: [number, number] | null = null;
-  for (const term of surface.terminals ?? []) {
-    const built = buildShapeFromLatLon(term.coords, term.holes, anchorMx, anchorMy);
-    if (!built) continue;
-    if (!firstTermPt) firstTermPt = built.outerXZ[0];
-
-    // Flat 2D Terminal Footprint (with interior courtyard holes preserved)
-    const flatGeo = new THREE.ShapeGeometry(built.shape);
-    flatGeo.rotateX(-Math.PI / 2);
-    const flatNonIdx = flatGeo.index ? flatGeo.toNonIndexed() : flatGeo;
-    const fPos = flatNonIdx.getAttribute('position');
-    for (let i = 0; i < fPos.count; i++) {
-      termFlatVerts.push(fPos.getX(i), 0, fPos.getZ(i));
-    }
-    if (flatNonIdx !== flatGeo) flatNonIdx.dispose();
-    flatGeo.dispose();
-
-    for (let i = 0; i < built.outerXZ.length; i++) {
-      const a = built.outerXZ[i];
-      const b = built.outerXZ[(i + 1) % built.outerXZ.length];
-      termFlatEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
-    }
-    for (const hole of term.holes ?? []) {
-      const holeXZ = hole.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
-      for (let i = 0; i < holeXZ.length; i++) {
-        const a = holeXZ[i];
-        const b = holeXZ[(i + 1) % holeXZ.length];
-        termFlatEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
-      }
-    }
-
-    // 3D Extruded Terminal / Concourse / Hangar Building (height scaled by building kind)
-    const heightM =
-      term.buildingKind === 'hangar' ? 9.5 : term.buildingKind === 'concourse' ? 13.5 : 16.5;
-    const ext = new THREE.ExtrudeGeometry(built.shape, {depth: heightM * mercScale, bevelEnabled: false});
-    ext.rotateX(-Math.PI / 2);
-    const nonIdx = ext.index ? ext.toNonIndexed() : ext;
-    const pos = nonIdx.getAttribute('position');
-    for (let i = 0; i < pos.count; i++) {
-      terminal3DVerts.push(pos.getX(i), pos.getY(i) + 0.15, pos.getZ(i));
-    }
-    if (nonIdx !== ext) nonIdx.dispose();
-    ext.dispose();
-
-    for (let i = 0; i < built.outerXZ.length; i++) {
-      const a = built.outerXZ[i];
-      const b = built.outerXZ[(i + 1) % built.outerXZ.length];
-      terminal3DEdgeSegs.push(a[0], (heightM + 0.2) * mercScale, a[1], b[0], (heightM + 0.2) * mercScale, b[1]);
-    }
-
-    terminalContours.push({
-      centerXZ: term.center
-        ? latLonToLocalXZ(term.center[0], term.center[1], anchorMx, anchorMy)
-        : built.outerXZ[0],
-      outerXZ: built.outerXZ,
-      isHangar: term.buildingKind === 'hangar',
-    });
-
-    const tLabel = (term.name || term.ref || '').trim();
-    if (tLabel && term.center) {
-      apronLabels.push({
-        lat: term.center[0],
-        lon: term.center[1],
-        text: tLabel.slice(0, 18),
-        kind: 'terminal',
-      });
-    }
-  }
-
-  for (const gate of surface.gates ?? []) {
-    if (!gate.ref) continue;
-    apronLabels.push({
-      lat: gate.lat,
-      lon: gate.lon,
-      text: gate.ref.slice(0, 8),
-      kind: 'gate',
-    });
-  }
-
-  // Build Procedural 3D ATC Control Tower + ASR Radar Antenna next to terminal/anchor inside terminal3DGroup
-  const towerX = firstTermPt ? firstTermPt[0] + 45 * mercScale : 120 * mercScale;
-  const towerZ = firstTermPt ? firstTermPt[1] - 45 * mercScale : -120 * mercScale;
-  const shaftGeo = new THREE.CylinderGeometry(5.5 * mercScale, 7.5 * mercScale, 54 * mercScale, 12);
-  const shaftMat = new THREE.MeshStandardMaterial({color: '#64748B', roughness: 0.55, metalness: 0.25});
-  const shaft = new THREE.Mesh(shaftGeo, shaftMat);
-  shaft.position.set(towerX, 27 * mercScale, towerZ);
-  shaft.castShadow = true;
-  shaft.receiveShadow = true;
-  const cabGeo = new THREE.CylinderGeometry(12.5 * mercScale, 8 * mercScale, 11 * mercScale, 8);
-  const cabMat = new THREE.MeshStandardMaterial({color: '#0EA5E9', roughness: 0.12, metalness: 0.4});
-  const cab = new THREE.Mesh(cabGeo, cabMat);
-  cab.position.set(towerX, 58 * mercScale, towerZ);
-  cab.castShadow = true;
-  const capGeo = new THREE.CylinderGeometry(3 * mercScale, 13 * mercScale, 4.5 * mercScale, 8);
-  const capMat = new THREE.MeshStandardMaterial({color: '#1E293B', roughness: 0.5, metalness: 0.3});
-  const cap = new THREE.Mesh(capGeo, capMat);
-  cap.position.set(towerX, 65.5 * mercScale, towerZ);
-  cap.castShadow = true;
-  const beaconGeo = new THREE.SphereGeometry(2.2 * mercScale, 8, 8);
-  const beaconMat = new THREE.MeshBasicMaterial({color: '#EF4444'});
-  const beacon = new THREE.Mesh(beaconGeo, beaconMat);
-  beacon.position.set(towerX, 69 * mercScale, towerZ);
-  const asrMastGeo = new THREE.CylinderGeometry(1.1 * mercScale, 1.5 * mercScale, 18 * mercScale, 8);
-  const asrMast = new THREE.Mesh(asrMastGeo, shaftMat);
-  asrMast.position.set(towerX + 26 * mercScale, 9 * mercScale, towerZ + 14 * mercScale);
-  asrMast.castShadow = true;
-  const asrDishGeo = new THREE.BoxGeometry(7.2 * mercScale, 2.8 * mercScale, 1.4 * mercScale);
-  const asrDishMat = new THREE.MeshStandardMaterial({color: '#F8FAFC', roughness: 0.35, metalness: 0.65});
-  const asrDish = new THREE.Mesh(asrDishGeo, asrDishMat);
-  asrDish.position.set(towerX + 26 * mercScale, 19.2 * mercScale, towerZ + 14 * mercScale);
-  asrDish.castShadow = true;
-  terminal3DGroup.add(shaft, cab, cap, beacon, asrMast, asrDish);
-  disposables.push(shaftGeo, shaftMat, cabGeo, cabMat, capGeo, capMat, beaconGeo, beaconMat, asrMastGeo, asrDishGeo, asrDishMat);
-
-  // 3. Collect True Runway Centerline Geometry First (strict hold-short exclusion!)
+  // 2. Collect True Runway Centerline Geometry First (strict hold-short & building clearance!)
   const runways = applyDisplacedThresholds(surface.icao, surface.runways);
   const runwayXZList: Array<{
     pts: Array<[number, number]>;
@@ -842,6 +729,509 @@ export function buildGpuAirfieldGroup(
     }
     return false;
   };
+
+  // Helper: architectural wall glazing curtain-band for extruded terminal contours
+  const appendWallGlazingXZ = (
+    outerXZ: Array<[number, number]>,
+    yBotM: number,
+    yTopM: number,
+  ) => {
+    if (outerXZ.length < 3) return;
+    const y0 = yBotM * mercScale;
+    const y1 = yTopM * mercScale;
+    const outset = 0.28 * mercScale;
+    const minSegLen = 8 * mercScale;
+    // Compute signed area to orient outward normal cleanly
+    let area2 = 0;
+    for (let i = 0; i < outerXZ.length; i++) {
+      const a = outerXZ[i];
+      const b = outerXZ[(i + 1) % outerXZ.length];
+      area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    const cwSign = area2 >= 0 ? -1 : 1;
+    for (let i = 0; i < outerXZ.length; i++) {
+      const a = outerXZ[i];
+      const b = outerXZ[(i + 1) % outerXZ.length];
+      const dx = b[0] - a[0];
+      const dz = b[1] - a[1];
+      const len = Math.hypot(dx, dz);
+      if (len < minSegLen) continue;
+      const nx = ((-dz / len) * cwSign) * outset;
+      const nz = ((dx / len) * cwSign) * outset;
+      const ax = a[0] + nx;
+      const az = a[1] + nz;
+      const bx = b[0] + nx;
+      const bz = b[1] + nz;
+      terminalGlassVerts.push(
+        ax, y0, az,
+        bx, y0, bz,
+        bx, y1, bz,
+        ax, y0, az,
+        bx, y1, bz,
+        ax, y1, az,
+      );
+    }
+  };
+
+  // Helper: oriented 3D architectural box with optional glazing band & 2D footprint
+  const appendOrientedBox3D = (
+    cx: number,
+    cz: number,
+    ux: number,
+    uz: number,
+    rx: number,
+    rz: number,
+    halfLen: number,
+    halfW: number,
+    y0: number,
+    y1: number,
+    targetVerts: number[],
+    edgeSegs?: number[],
+    withFlatFootprint = false,
+  ): Array<[number, number]> => {
+    const cross = ux * rz - uz * rx;
+    const rawCorners: Array<[number, number]> = [
+      [cx - ux * halfLen - rx * halfW, cz - uz * halfLen - rz * halfW],
+      [cx + ux * halfLen - rx * halfW, cz + uz * halfLen - rz * halfW],
+      [cx + ux * halfLen + rx * halfW, cz + uz * halfLen + rz * halfW],
+      [cx - ux * halfLen + rx * halfW, cz - uz * halfLen + rz * halfW],
+    ];
+    // Ensure consistent CCW winding in XZ (+Y top normal, outward side normals)
+    const corners: Array<[number, number]> =
+      cross >= 0 ? [rawCorners[0], rawCorners[3], rawCorners[2], rawCorners[1]] : rawCorners;
+    const [p0, p1, p2, p3] = corners;
+    // Top face (+Y)
+    targetVerts.push(
+      p0[0], y1, p0[1],
+      p1[0], y1, p1[1],
+      p2[0], y1, p2[1],
+      p0[0], y1, p0[1],
+      p2[0], y1, p2[1],
+      p3[0], y1, p3[1],
+    );
+    // 4 Side faces
+    for (let i = 0; i < 4; i++) {
+      const a = corners[i];
+      const b = corners[(i + 1) % 4];
+      targetVerts.push(
+        a[0], y0, a[1],
+        b[0], y0, b[1],
+        b[0], y1, b[1],
+        a[0], y0, a[1],
+        b[0], y1, b[1],
+        a[0], y1, a[1],
+      );
+      if (edgeSegs) {
+        edgeSegs.push(a[0], y1 + 0.08 * mercScale, a[1], b[0], y1 + 0.08 * mercScale, b[1]);
+      }
+    }
+    if (withFlatFootprint) {
+      appendRectXZ(cx, cz, ux, uz, rx, rz, halfLen, halfW, 0, termFlatVerts);
+      for (let i = 0; i < 4; i++) {
+        const a = corners[i];
+        const b = corners[(i + 1) % 4];
+        termFlatEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
+      }
+    }
+    return corners;
+  };
+
+  // 3. Terminals & Concourses: crisp hole-aware flat 2D footprints + 3D extruded concourses, glazing & ATC tower
+  let firstTermPt: [number, number] | null = null;
+  for (const term of surface.terminals ?? []) {
+    const built = buildShapeFromLatLon(term.coords, term.holes, anchorMx, anchorMy);
+    if (!built) continue;
+    if (!firstTermPt) firstTermPt = built.outerXZ[0];
+
+    // Flat 2D Terminal Footprint (with interior courtyard holes preserved)
+    const flatGeo = new THREE.ShapeGeometry(built.shape);
+    flatGeo.rotateX(-Math.PI / 2);
+    const flatNonIdx = flatGeo.index ? flatGeo.toNonIndexed() : flatGeo;
+    const fPos = flatNonIdx.getAttribute('position');
+    for (let i = 0; i < fPos.count; i++) {
+      termFlatVerts.push(fPos.getX(i), 0, fPos.getZ(i));
+    }
+    if (flatNonIdx !== flatGeo) flatNonIdx.dispose();
+    flatGeo.dispose();
+
+    for (let i = 0; i < built.outerXZ.length; i++) {
+      const a = built.outerXZ[i];
+      const b = built.outerXZ[(i + 1) % built.outerXZ.length];
+      termFlatEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
+    }
+    for (const hole of term.holes ?? []) {
+      const holeXZ = hole.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
+      for (let i = 0; i < holeXZ.length; i++) {
+        const a = holeXZ[i];
+        const b = holeXZ[(i + 1) % holeXZ.length];
+        termFlatEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
+      }
+    }
+
+    // 3D Extruded Terminal / Concourse / Hangar Building (height scaled by building kind)
+    const isHangar = term.buildingKind === 'hangar';
+    const heightM = isHangar ? 10.2 : term.buildingKind === 'concourse' ? 14.2 : 17.0;
+    const ext = new THREE.ExtrudeGeometry(built.shape, {depth: heightM * mercScale, bevelEnabled: false});
+    ext.rotateX(-Math.PI / 2);
+    const nonIdx = ext.index ? ext.toNonIndexed() : ext;
+    const pos = nonIdx.getAttribute('position');
+    for (let i = 0; i < pos.count; i++) {
+      terminal3DVerts.push(pos.getX(i), pos.getY(i) + 0.15, pos.getZ(i));
+    }
+    if (nonIdx !== ext) nonIdx.dispose();
+    ext.dispose();
+
+    for (let i = 0; i < built.outerXZ.length; i++) {
+      const a = built.outerXZ[i];
+      const b = built.outerXZ[(i + 1) % built.outerXZ.length];
+      terminal3DEdgeSegs.push(a[0], (heightM + 0.25) * mercScale, a[1], b[0], (heightM + 0.25) * mercScale, b[1]);
+    }
+
+    // Architectural glass curtain-wall band & rooftop penthouse on passenger terminals/concourses
+    const centerXZ: [number, number] = term.center
+      ? latLonToLocalXZ(term.center[0], term.center[1], anchorMx, anchorMy)
+      : (() => {
+          let sx = 0;
+          let sz = 0;
+          for (const p of built.outerXZ) {
+            sx += p[0];
+            sz += p[1];
+          }
+          return [sx / built.outerXZ.length, sz / built.outerXZ.length] as [number, number];
+        })();
+
+    if (!isHangar) {
+      appendWallGlazingXZ(built.outerXZ, heightM * 0.28, heightM * 0.84);
+      if (built.areaAbs > 2200 * mercScale * mercScale) {
+        const edge0 = built.outerXZ[0];
+        const edge1 = built.outerXZ[1 % built.outerXZ.length];
+        const elen = Math.hypot(edge1[0] - edge0[0], edge1[1] - edge0[1]) || 1;
+        const eux = (edge1[0] - edge0[0]) / elen;
+        const euz = (edge1[1] - edge0[1]) / elen;
+        appendOrientedBox3D(
+          centerXZ[0],
+          centerXZ[1],
+          eux,
+          euz,
+          -euz,
+          eux,
+          12 * mercScale,
+          7 * mercScale,
+          heightM * mercScale,
+          (heightM + 3.2) * mercScale,
+          terminalRoofVerts,
+          terminal3DEdgeSegs,
+          false,
+        );
+      }
+    }
+
+    terminalContours.push({
+      centerXZ,
+      outerXZ: built.outerXZ,
+      isHangar,
+    });
+
+    const tLabel = (term.name || term.ref || '').trim();
+    if (tLabel && term.center) {
+      apronLabels.push({
+        lat: term.center[0],
+        lon: term.center[1],
+        text: tLabel.slice(0, 18),
+        kind: 'terminal',
+      });
+    }
+  }
+
+  for (const gate of surface.gates ?? []) {
+    if (!gate.ref) continue;
+    apronLabels.push({
+      lat: gate.lat,
+      lon: gate.lon,
+      text: gate.ref.slice(0, 8),
+      kind: 'gate',
+    });
+  }
+
+  // Procedural Runway-Safe Terminal Complex when OSM lacks terminal building polygons
+  let proceduralAirsideRef: {
+    cx: number;
+    cz: number;
+    ux: number;
+    uz: number;
+    airX: number;
+    airZ: number;
+  } | null = null;
+
+  if (terminalContours.length === 0) {
+    // Choose longest runway as alignment axis
+    let bestRwy = runwayXZList[0] ?? null;
+    let bestRwyLen = 0;
+    for (const r of runwayXZList) {
+      let l = 0;
+      for (let i = 0; i < r.pts.length - 1; i++) {
+        l += Math.hypot(r.pts[i + 1][0] - r.pts[i][0], r.pts[i + 1][1] - r.pts[i][1]);
+      }
+      if (l > bestRwyLen) {
+        bestRwyLen = l;
+        bestRwy = r;
+      }
+    }
+
+    let rMidX = 0;
+    let rMidZ = 0;
+    let ux = 1;
+    let uz = 0;
+    let basePerpM = 185;
+    if (bestRwy && bestRwy.pts.length >= 2) {
+      const p0 = bestRwy.pts[0];
+      const p1 = bestRwy.pts[bestRwy.pts.length - 1];
+      rMidX = (p0[0] + p1[0]) * 0.5;
+      rMidZ = (p0[1] + p1[1]) * 0.5;
+      const dLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
+      ux = (p1[0] - p0[0]) / dLen;
+      uz = (p1[1] - p0[1]) / dLen;
+      basePerpM = bestRwy.halfW / mercScale + 170;
+    }
+    const rx = -uz;
+    const rz = ux;
+
+    // Pick closest runway-clear candidate beside the primary runway
+    type CandidateSlot = {cx: number; cz: number; sgn: number; score: number};
+    const chosen: {best: CandidateSlot | null} = {best: null};
+    const alongOffsetsM = [0, -180, 180, -340, 340];
+    const perpOffsetsM = [basePerpM, basePerpM + 55, basePerpM + 115, basePerpM + 180];
+    for (const pOff of perpOffsetsM) {
+      for (const aOff of alongOffsetsM) {
+        for (const sgn of [-1, 1]) {
+          const cx = rMidX + ux * (aOff * mercScale) + rx * (sgn * pOff * mercScale);
+          const cz = rMidZ + uz * (aOff * mercScale) + rz * (sgn * pOff * mercScale);
+          const safeCenter = !isInsideAnyRunway(cx, cz, 85);
+          if (!safeCenter) continue;
+          const safeFootprint =
+            !isInsideAnyRunway(cx - ux * 95 * mercScale - rx * 28 * mercScale, cz - uz * 95 * mercScale - rz * 28 * mercScale, 40) &&
+            !isInsideAnyRunway(cx + ux * 95 * mercScale - rx * 28 * mercScale, cz + uz * 95 * mercScale - rz * 28 * mercScale, 40) &&
+            !isInsideAnyRunway(cx - ux * 95 * mercScale + rx * 28 * mercScale, cz - uz * 95 * mercScale + rz * 28 * mercScale, 40) &&
+            !isInsideAnyRunway(cx + ux * 95 * mercScale + rx * 28 * mercScale, cz + uz * 95 * mercScale + rz * 28 * mercScale, 40);
+          if (!safeFootprint) continue;
+          const score = Math.hypot(cx, cz);
+          if (!chosen.best || score < chosen.best.score) {
+            chosen.best = {cx, cz, sgn, score};
+          }
+        }
+      }
+      if (chosen.best) break;
+    }
+
+    const tcX = chosen.best ? chosen.best.cx : rMidX + rx * (210 * mercScale);
+    const tcZ = chosen.best ? chosen.best.cz : rMidZ + rz * (210 * mercScale);
+    const toRwyDot = (rMidX - tcX) * rx + (rMidZ - tcZ) * rz;
+    const airSgn = toRwyDot >= 0 ? 1 : -1;
+    const airX = rx * airSgn;
+    const airZ = rz * airSgn;
+
+    proceduralAirsideRef = {cx: tcX, cz: tcZ, ux, uz, airX, airZ};
+    if (!firstTermPt) firstTermPt = [tcX, tcZ];
+
+    // Main terminal hall (190m x 42m x 16m) + glazing + rooftop skylight atrium
+    const mainHall = appendOrientedBox3D(
+      tcX,
+      tcZ,
+      ux,
+      uz,
+      airX,
+      airZ,
+      95 * mercScale,
+      21 * mercScale,
+      0.15,
+      16 * mercScale,
+      terminal3DVerts,
+      terminal3DEdgeSegs,
+      true,
+    );
+    appendWallGlazingXZ(mainHall, 4.2, 13.4);
+
+    // Central raised check-in atrium + skylight roof (74m x 48m x 21m)
+    const atrium = appendOrientedBox3D(
+      tcX,
+      tcZ,
+      ux,
+      uz,
+      airX,
+      airZ,
+      37 * mercScale,
+      24 * mercScale,
+      15.8 * mercScale,
+      21.4 * mercScale,
+      terminalRoofVerts,
+      terminal3DEdgeSegs,
+      false,
+    );
+    appendWallGlazingXZ(atrium, 16.4, 20.6);
+
+    // Airside concourse pier projecting toward apron (148m x 22m x 13.5m)
+    const pierOffsetM = 28;
+    const pierX = tcX + airX * (pierOffsetM * mercScale);
+    const pierZ = tcZ + airZ * (pierOffsetM * mercScale);
+    const pier = appendOrientedBox3D(
+      pierX,
+      pierZ,
+      ux,
+      uz,
+      airX,
+      airZ,
+      74 * mercScale,
+      11 * mercScale,
+      0.15,
+      13.5 * mercScale,
+      terminal3DVerts,
+      terminal3DEdgeSegs,
+      true,
+    );
+    appendWallGlazingXZ(pier, 3.6, 11.4);
+
+    // Rooftop HVAC & architectural crown on concourse pier
+    appendOrientedBox3D(
+      pierX,
+      pierZ,
+      ux,
+      uz,
+      airX,
+      airZ,
+      58 * mercScale,
+      5.5 * mercScale,
+      13.4 * mercScale,
+      15.4 * mercScale,
+      terminalRoofVerts,
+      terminal3DEdgeSegs,
+      false,
+    );
+
+    terminalContours.push(
+      {centerXZ: [tcX, tcZ], outerXZ: mainHall, isHangar: false},
+      {centerXZ: [pierX, pierZ], outerXZ: pier, isHangar: false},
+    );
+
+    // Synthesize concrete apron pad beneath terminal & airside stands if OSM lacked aprons
+    if (apronVerts.length === 0) {
+      const apCenterX = tcX + airX * (48 * mercScale);
+      const apCenterZ = tcZ + airZ * (48 * mercScale);
+      if (!isInsideAnyRunway(apCenterX, apCenterZ, 55)) {
+        const apHalfL = 135 * mercScale;
+        const apHalfW = 58 * mercScale;
+        appendRectXZ(apCenterX, apCenterZ, ux, uz, airX, airZ, apHalfL, apHalfW, 0, apronVerts);
+        const apCorners: Array<[number, number]> = [
+          [apCenterX - ux * apHalfL - airX * apHalfW, apCenterZ - uz * apHalfL - airZ * apHalfW],
+          [apCenterX + ux * apHalfL - airX * apHalfW, apCenterZ + uz * apHalfL - airZ * apHalfW],
+          [apCenterX + ux * apHalfL + airX * apHalfW, apCenterZ + uz * apHalfL + airZ * apHalfW],
+          [apCenterX - ux * apHalfL + airX * apHalfW, apCenterZ - uz * apHalfL + airZ * apHalfW],
+        ];
+        for (let i = 0; i < 4; i++) {
+          const a = apCorners[i];
+          const b = apCorners[(i + 1) % 4];
+          apronEdgeSegs.push(a[0], 0, a[1], b[0], 0, b[1]);
+        }
+      }
+    }
+
+    // Two flanking maintenance/cargo hangars where clear of runways
+    for (const side of [-1, 1]) {
+      const hx = tcX + ux * (side * 155 * mercScale) - airX * (8 * mercScale);
+      const hz = tcZ + uz * (side * 155 * mercScale) - airZ * (8 * mercScale);
+      if (!isInsideAnyRunway(hx, hz, 55)) {
+        const hBox = appendOrientedBox3D(
+          hx,
+          hz,
+          ux,
+          uz,
+          airX,
+          airZ,
+          28 * mercScale,
+          20 * mercScale,
+          0.15,
+          10.5 * mercScale,
+          terminal3DVerts,
+          terminal3DEdgeSegs,
+          true,
+        );
+        appendOrientedBox3D(
+          hx,
+          hz,
+          ux,
+          uz,
+          airX,
+          airZ,
+          24 * mercScale,
+          13 * mercScale,
+          10.4 * mercScale,
+          12.4 * mercScale,
+          terminalRoofVerts,
+          terminal3DEdgeSegs,
+          false,
+        );
+        terminalContours.push({centerXZ: [hx, hz], outerXZ: hBox, isHangar: true});
+      }
+    }
+  }
+
+  // Build Procedural 3D ATC Control Tower + ASR Radar Antenna outside any runway strip
+  const towerAnchor = firstTermPt ?? [0, 0];
+  let towerX = towerAnchor[0] + 65 * mercScale;
+  let towerZ = towerAnchor[1] - 65 * mercScale;
+  const towerCandidates: Array<[number, number]> = [
+    [65, -65],
+    [-65, -65],
+    [65, 65],
+    [-65, 65],
+    [115, -90],
+    [-115, -90],
+    [115, 90],
+    [-115, 90],
+    [180, 0],
+    [-180, 0],
+    [0, 180],
+    [0, -180],
+  ];
+  for (const [ox, oz] of towerCandidates) {
+    const candX = towerAnchor[0] + ox * mercScale;
+    const candZ = towerAnchor[1] + oz * mercScale;
+    if (!isInsideAnyRunway(candX, candZ, 62)) {
+      towerX = candX;
+      towerZ = candZ;
+      break;
+    }
+  }
+  const shaftGeo = new THREE.CylinderGeometry(5.5 * mercScale, 7.5 * mercScale, 54 * mercScale, 12);
+  const shaftMat = new THREE.MeshStandardMaterial({color: '#64748B', roughness: 0.55, metalness: 0.25});
+  const shaft = new THREE.Mesh(shaftGeo, shaftMat);
+  shaft.position.set(towerX, 27 * mercScale, towerZ);
+  shaft.castShadow = true;
+  shaft.receiveShadow = true;
+  const cabGeo = new THREE.CylinderGeometry(12.5 * mercScale, 8 * mercScale, 11 * mercScale, 8);
+  const cabMat = new THREE.MeshStandardMaterial({color: '#0EA5E9', roughness: 0.12, metalness: 0.4});
+  const cab = new THREE.Mesh(cabGeo, cabMat);
+  cab.position.set(towerX, 58 * mercScale, towerZ);
+  cab.castShadow = true;
+  const capGeo = new THREE.CylinderGeometry(3 * mercScale, 13 * mercScale, 4.5 * mercScale, 8);
+  const capMat = new THREE.MeshStandardMaterial({color: '#1E293B', roughness: 0.5, metalness: 0.3});
+  const cap = new THREE.Mesh(capGeo, capMat);
+  cap.position.set(towerX, 65.5 * mercScale, towerZ);
+  cap.castShadow = true;
+  const beaconGeo = new THREE.SphereGeometry(2.2 * mercScale, 8, 8);
+  const beaconMat = new THREE.MeshBasicMaterial({color: '#EF4444'});
+  const beacon = new THREE.Mesh(beaconGeo, beaconMat);
+  beacon.position.set(towerX, 69 * mercScale, towerZ);
+  const asrMastGeo = new THREE.CylinderGeometry(1.1 * mercScale, 1.5 * mercScale, 18 * mercScale, 8);
+  const asrMast = new THREE.Mesh(asrMastGeo, shaftMat);
+  asrMast.position.set(towerX + 26 * mercScale, 9 * mercScale, towerZ + 14 * mercScale);
+  asrMast.castShadow = true;
+  const asrDishGeo = new THREE.BoxGeometry(7.2 * mercScale, 2.8 * mercScale, 1.4 * mercScale);
+  const asrDishMat = new THREE.MeshStandardMaterial({color: '#F8FAFC', roughness: 0.35, metalness: 0.65});
+  const asrDish = new THREE.Mesh(asrDishGeo, asrDishMat);
+  asrDish.position.set(towerX + 26 * mercScale, 19.2 * mercScale, towerZ + 14 * mercScale);
+  asrDish.castShadow = true;
+  terminal3DGroup.add(shaft, cab, cap, beacon, asrMast, asrDish);
+  disposables.push(shaftGeo, shaftMat, cabGeo, cabMat, capGeo, capMat, beaconGeo, beaconMat, asrMastGeo, asrDishGeo, asrDishMat);
 
   // 4. Merged Seamless Flightdeck Taxiways + Taxilanes (Round Joint Caps + Bold Opaque Borders!)
   const mergedTwys = mergeTaxiwaySegments(surface.taxiways);
@@ -1442,6 +1832,18 @@ export function buildGpuAirfieldGroup(
       }
     }
   }
+  // Synthesize airside gate stands along procedural concourse pier when OSM stands/gates are absent
+  if (standPositionsXZ.length === 0 && proceduralAirsideRef) {
+    const {cx, cz, ux, uz, airX, airZ} = proceduralAirsideRef;
+    const standYaw = Math.atan2(-airX, -airZ);
+    for (const alongM of [-55, -33, -11, 11, 33, 55]) {
+      const sx = cx + ux * (alongM * mercScale) + airX * (64 * mercScale);
+      const sz = cz + uz * (alongM * mercScale) + airZ * (64 * mercScale);
+      if (!isInsideAnyRunway(sx, sz, 28)) {
+        standPositionsXZ.push({x: sx, z: sz, yaw: standYaw});
+      }
+    }
+  }
 
   if (standPositionsXZ.length > 0) {
     const dummy = new THREE.Object3D();
@@ -1682,15 +2084,43 @@ export function buildGpuAirfieldGroup(
     terminal3DGroup,
     terminal3DVerts,
     new THREE.MeshStandardMaterial({
-      color: isDark ? '#1e293b' : '#475569',
-      roughness: 0.55,
-      metalness: 0.25,
+      color: isDark ? '#334155' : '#cbd5e1',
+      roughness: 0.48,
+      metalness: 0.28,
       side: THREE.DoubleSide,
     }),
     5,
     {cast: true, receive: true, computeNormals: true},
   );
-  makeLines(terminal3DGroup, terminal3DEdgeSegs, '#38BDF8', 0.8, false, 6, true);
+  makeTriMesh(
+    terminal3DGroup,
+    terminalGlassVerts,
+    new THREE.MeshStandardMaterial({
+      color: isDark ? '#38BDF8' : '#0284C7',
+      emissive: isDark ? '#0EA5E9' : '#0369A1',
+      emissiveIntensity: isDark ? 0.38 : 0.12,
+      roughness: 0.14,
+      metalness: 0.58,
+      transparent: true,
+      opacity: 0.78,
+      side: THREE.DoubleSide,
+    }),
+    6,
+    {cast: false, receive: false, computeNormals: true},
+  );
+  makeTriMesh(
+    terminal3DGroup,
+    terminalRoofVerts,
+    new THREE.MeshStandardMaterial({
+      color: isDark ? '#475569' : '#94a3b8',
+      roughness: 0.42,
+      metalness: 0.35,
+      side: THREE.DoubleSide,
+    }),
+    6,
+    {cast: true, receive: true, computeNormals: true},
+  );
+  makeLines(terminal3DGroup, terminal3DEdgeSegs, '#38BDF8', 0.85, false, 7, true);
 
   // Bold SOLID OPAQUE Taxiway Outline Borders (never transparent!)
   makeTriMesh(
@@ -1729,12 +2159,12 @@ export function buildGpuAirfieldGroup(
   // Crisp WebGL continuous line ONLY for wide/regional zoom (< 12.2) so close intersections have zero extra lines!
   makeLines(thinLinesGroup, twyThinLineSegs, '#FACC15', 0.92, false, -21);
 
-  // Runways (Special Green Overlay for KSFO!)
+  // Runways (Crisp AirNav / FlightDeck Basalt Asphalt & High-Contrast Threshold Markings)
   makeTriMesh(
     group,
     rwyShoulderVerts,
     new THREE.MeshBasicMaterial({
-      color: isSfo ? '#10B981' : '#334155',
+      color: isSfo ? '#10B981' : isDark ? '#3B485E' : '#475569',
       side: THREE.DoubleSide,
       depthTest: false,
       depthWrite: false,
@@ -1745,7 +2175,7 @@ export function buildGpuAirfieldGroup(
     group,
     rwyBlastPadVerts,
     new THREE.MeshBasicMaterial({
-      color: '#0F172A',
+      color: '#1E293B',
       side: THREE.DoubleSide,
       depthTest: false,
       depthWrite: false,
@@ -1756,7 +2186,7 @@ export function buildGpuAirfieldGroup(
     group,
     rwyDeckVerts,
     new THREE.MeshBasicMaterial({
-      color: isSfo ? '#064E3B' : '#060910',
+      color: isSfo ? '#064E3B' : isDark ? '#151D2B' : '#1E293B',
       side: THREE.DoubleSide,
       depthTest: false,
       depthWrite: false,
@@ -1956,15 +2386,23 @@ export class PersistentAirfieldStore {
         Math.hypot(b.lat - priorityLat, b.lon - priorityLon),
     );
 
-    // 1) Seed curated runways synchronously on Frame-0
+    // 1) Seed curated runways synchronously on Frame-0 and immediately notify render loop
     for (const ap of sorted) {
       this.getInstant(ap.icao, ap.lat, ap.lon);
     }
+    queueMicrotask(() => this.onUpdated());
 
-    // 2) Atomically hydrate ALL 28 hub layouts at once from static /data/airfields-pack.json + IndexedDB cache
+    // 2) Atomically hydrate ALL catalog hubs from static /data/airfields-pack.json + IndexedDB + /api/surface/batch
     void (async () => {
-      const [packMap] = await Promise.all([
+      const batchIcaos = sorted
+        .slice(0, 48)
+        .map((a) => a.icao)
+        .join(',');
+      const [packMap, batchRes] = await Promise.all([
         loadAirfieldsPack(),
+        apiFetchJson<{surfaces?: Record<string, AirfieldSurfaceData>}>(
+          `/api/surface/batch?icaos=${encodeURIComponent(batchIcaos)}`,
+        ).catch(() => ({surfaces: undefined})),
         Promise.all(
           sorted.map(async (ap) => {
             const hit = await loadCachedSurface(ap.icao);
@@ -1993,6 +2431,30 @@ export class PersistentAirfieldStore {
           };
           this.memCache.set(key, clean);
           void saveCachedSurface(key, clean);
+        }
+      }
+
+      if (batchRes?.surfaces) {
+        for (const [k, surf] of Object.entries(batchRes.surfaces)) {
+          if (!surf || (surf.runways.length === 0 && surf.taxiways.length === 0)) continue;
+          const key = k.toUpperCase();
+          const existing = this.memCache.get(key);
+          const shouldReplace =
+            !existing ||
+            (existing.source !== 'osm-overpass' &&
+              (surf.source === 'osm-overpass' ||
+                surf.runways.length > existing.runways.length ||
+                surf.taxiways.length > existing.taxiways.length));
+          if (shouldReplace) {
+            const clean: AirfieldSurfaceData = {
+              ...surf,
+              runways: applyDisplacedThresholds(key, surf.runways),
+            };
+            this.memCache.set(key, clean);
+            if (clean.source === 'osm-overpass') {
+              void saveCachedSurface(key, clean);
+            }
+          }
         }
       }
       this.onUpdated();

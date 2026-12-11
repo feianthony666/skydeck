@@ -424,32 +424,32 @@ export function buildFlightDeckCockpit(
     bladeMetalMat,
   );
 
-  // 1) Forward Sloped Nose Radome Envelope (visible out lower windshield & exterior orbit)
+  // 1) Forward Sloped Nose Radome Envelope (cleanly below glare shield y=1.24, visible out lower windshield)
   const noseProfile: THREE.Vector2[] = [];
   for (let i = 0; i <= 14; i++) {
-    const t = i / 14; // 0 = radome tip (-3.75m ahead), 1 = windshield base (-1.05m)
-    const r = Math.pow(Math.sin(t * (Math.PI / 2)), 0.72) * 1.62;
+    const t = i / 14; // 0 = radome tip (-3.75m ahead), 1 = windshield base (-1.08m)
+    const r = Math.pow(Math.sin(t * (Math.PI / 2)), 0.72) * 1.48;
     noseProfile.push(new THREE.Vector2(r, t * 2.68));
   }
   const radomeGeo = new THREE.LatheGeometry(noseProfile, 28);
   radomeGeo.rotateX(-Math.PI / 2);
   const radome = new THREE.Mesh(radomeGeo, noseSkinMat);
-  radome.position.set(0, 0.38, -1.08);
-  radome.scale.set(1.02, 0.78, 1.0);
+  radome.position.set(0, 0.28, -1.08);
+  radome.scale.set(1.0, 0.56, 1.0);
   exteriorShell.add(radome);
   disposables.push(radomeGeo);
 
   // Weather Radar Radome Cap Tip + Anti-Glare Coaming Strip ahead of windshield
-  const tipCapGeo = new THREE.SphereGeometry(0.42, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.55);
+  const tipCapGeo = new THREE.SphereGeometry(0.4, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.55);
   tipCapGeo.rotateX(-Math.PI / 2);
   const tipCap = new THREE.Mesh(tipCapGeo, windowFrameMat);
-  tipCap.position.set(0, 0.38, -3.56);
-  tipCap.scale.set(1, 0.78, 1.15);
+  tipCap.position.set(0, 0.28, -3.56);
+  tipCap.scale.set(0.95, 0.56, 1.12);
   exteriorShell.add(tipCap);
 
-  const antiGlareGeo = new THREE.BoxGeometry(1.9, 0.05, 0.88);
+  const antiGlareGeo = new THREE.BoxGeometry(1.9, 0.04, 0.85);
   const antiGlare = new THREE.Mesh(antiGlareGeo, glareMat);
-  antiGlare.position.set(0, 1.21, -1.56);
+  antiGlare.position.set(0, 1.15, -1.55);
   antiGlare.rotation.x = 0.24;
   exteriorShell.add(antiGlare);
   disposables.push(tipCapGeo, antiGlareGeo);
@@ -460,20 +460,52 @@ export function buildFlightDeckCockpit(
   disposables.push(pitotGeo);
   for (const sgn of [-1, 1]) {
     const pitot = new THREE.Mesh(pitotGeo, bladeMetalMat);
-    pitot.position.set(sgn * 1.38, 0.52, -2.05);
+    pitot.position.set(sgn * 1.32, 0.45, -2.05);
     exteriorShell.add(pitot);
   }
 
   // 2) Exterior Forward-Mid Fuselage Shell surrounding & behind flight deck with GeoFS SVG Skin!
-  // Aft section wraps full 360° behind z = 0.45 so exterior orbit looks like real cockpit nose+cabin section
-  const aftHullGeo = new THREE.CylinderGeometry(1.78, 1.84, 10.5, 28, 1, true);
+  // Aft cabin tube behind z = 0.65 (leaves cockpit interior completely clear; adds full aft cabin + tailplane for Chase/Wing views)
+  const aftHullGeo = new THREE.CylinderGeometry(1.78, 1.84, 15.5, 28, 1, true);
   aftHullGeo.rotateX(Math.PI / 2);
   const aftHull = new THREE.Mesh(aftHullGeo, skinMat);
-  aftHull.position.set(0, 0.88, 5.75);
+  aftHull.position.set(0, 0.88, 8.4);
   exteriorShell.add(aftHull);
   disposables.push(aftHullGeo);
 
-  // Lower belly & exterior side cheeks flanking the cockpit (leaves upper windshield cutout open!)
+  // Aft Tapered Tailcone + Vertical Fin + Horizontal Stabilizers
+  const tailConeGeo = new THREE.CylinderGeometry(1.84, 0.35, 5.2, 24);
+  tailConeGeo.rotateX(Math.PI / 2);
+  const tailCone = new THREE.Mesh(tailConeGeo, noseSkinMat);
+  tailCone.position.set(0, 1.12, 18.7);
+  const finShape = new THREE.Shape();
+  finShape.moveTo(0, 0);
+  finShape.lineTo(3.6, 0);
+  finShape.lineTo(4.4, 4.1);
+  finShape.lineTo(2.4, 4.1);
+  finShape.closePath();
+  const tailFinGeo = new THREE.ExtrudeGeometry(finShape, {depth: 0.18, bevelEnabled: false});
+  tailFinGeo.rotateY(-Math.PI / 2);
+  const tailFin = new THREE.Mesh(tailFinGeo, accentTrimMat);
+  tailFin.position.set(0.09, 2.0, 15.8);
+  const hStabShape = new THREE.Shape();
+  hStabShape.moveTo(0, 0);
+  hStabShape.lineTo(5.1, 1.8);
+  hStabShape.lineTo(5.1, 2.75);
+  hStabShape.lineTo(0, 2.1);
+  hStabShape.closePath();
+  const hStabGeo = new THREE.ExtrudeGeometry(hStabShape, {depth: 0.14, bevelEnabled: false});
+  hStabGeo.rotateX(Math.PI / 2);
+  for (const sgn of [-1, 1] as const) {
+    const hs = new THREE.Mesh(hStabGeo, wingOuterMat);
+    hs.position.set(sgn * 0.65, 1.25, 17.5);
+    if (sgn === -1) hs.scale.x = -1;
+    exteriorShell.add(hs);
+  }
+  exteriorShell.add(tailCone, tailFin);
+  disposables.push(tailConeGeo, tailFinGeo, hStabGeo);
+
+  // Lower belly & exterior lower cheeks below the cockpit window sill (theta=0 after rotateX(PI/2) is -Y bottom!)
   const cheekShellGeo = new THREE.CylinderGeometry(
     1.76,
     1.78,
@@ -481,8 +513,8 @@ export function buildFlightDeckCockpit(
     28,
     1,
     true,
-    Math.PI * 0.34,
-    Math.PI * 1.32,
+    -Math.PI * 0.42,
+    Math.PI * 0.84,
   );
   cheekShellGeo.rotateX(Math.PI / 2);
   const cheekShell = new THREE.Mesh(cheekShellGeo, skinMat);
@@ -490,32 +522,36 @@ export function buildFlightDeckCockpit(
   exteriorShell.add(cheekShell);
   disposables.push(cheekShellGeo);
 
-  // Upper Cockpit Crown Canopy fairing above windshield eyebrow (z = -0.82 to +0.62)
+  // Upper Cockpit Crown Roof behind eyebrow (theta=PI after rotateX(PI/2) is +Y top; FrontSide so interior overhead stays visible)
   const crownGeo = new THREE.CylinderGeometry(
-    1.72,
-    1.78,
-    1.55,
+    1.76,
+    1.80,
+    1.46,
     24,
     1,
     true,
-    -Math.PI * 0.32,
-    Math.PI * 0.64,
+    Math.PI * 0.72,
+    Math.PI * 0.56,
   );
   crownGeo.rotateX(Math.PI / 2);
-  const crownMesh = new THREE.Mesh(crownGeo, noseSkinMat);
-  crownMesh.position.set(0, 0.94, -0.05);
+  const crownMat = noseSkinMat.clone();
+  crownMat.side = THREE.FrontSide;
+  const crownMesh = new THREE.Mesh(crownGeo, crownMat);
+  crownMesh.position.set(0, 0.94, -0.08);
   exteriorShell.add(crownMesh);
-  disposables.push(crownGeo);
+  disposables.push(crownGeo, crownMat);
 
   // Exterior Cockpit Aft Pressure Bulkhead + Door
   const bulkheadGeo = new THREE.CircleGeometry(1.78, 24);
-  const bulkhead = new THREE.Mesh(bulkheadGeo, panelMat);
+  const bulkheadMat = panelMat.clone();
+  bulkheadMat.side = THREE.BackSide; // visible from inside looking aft, transparent looking forward from chase camera!
+  const bulkhead = new THREE.Mesh(bulkheadGeo, bulkheadMat);
   bulkhead.position.set(0, 0.88, 0.65);
   const cockpitDoorGeo = new THREE.BoxGeometry(0.68, 1.68, 0.06);
   const cockpitDoor = new THREE.Mesh(cockpitDoorGeo, metalMat);
   cockpitDoor.position.set(0, 0.84, 0.63);
   exteriorShell.add(bulkhead, cockpitDoor);
-  disposables.push(bulkheadGeo, cockpitDoorGeo);
+  disposables.push(bulkheadGeo, bulkheadMat, cockpitDoorGeo);
 
   // 3) Visible Exterior Swept Wings + Winglets + Spinning Turbofan Engines outside side windows!
   const wingShape = new THREE.Shape();
@@ -599,33 +635,10 @@ export function buildFlightDeckCockpit(
 
   group.add(exteriorShell);
 
-  // Outside Horizon Terrain Grid & Altitude Cloud Deck visible through windshield
+  // Keep lightweight outsideWorld & cloudLayer placeholder groups so callers remain compatible;
+  // real atmospheric sky, volumetric clouds & DEM terrain come from msfsEnvironmentEngine + CockpitView terrainGroup.
   const outsideWorld = new THREE.Group();
-  const terrainGeo = new THREE.PlaneGeometry(420, 420);
-  terrainGeo.rotateX(-Math.PI / 2);
-  const terrainMat = new THREE.MeshStandardMaterial({color: '#0D1B2A', roughness: 0.95});
-  const terrain = new THREE.Mesh(terrainGeo, terrainMat);
-  terrain.position.set(0, -14, -140);
-  const terrainGrid = new THREE.GridHelper(320, 32, '#1E3A5F', '#152538');
-  terrainGrid.position.set(0, -13.9, -140);
-  outsideWorld.add(terrain, terrainGrid);
-  disposables.push(terrainGeo, terrainMat);
-
   const cloudLayer = new THREE.Group();
-  const cloudGeo = new THREE.SphereGeometry(6, 12, 8);
-  cloudGeo.scale(2.8, 0.38, 1.6);
-  const cloudMat = new THREE.MeshStandardMaterial({
-    color: '#CBD5E1',
-    transparent: true,
-    opacity: 0.42,
-    roughness: 0.9,
-  });
-  disposables.push(cloudGeo, cloudMat);
-  for (let i = 0; i < 14; i++) {
-    const puff = new THREE.Mesh(cloudGeo, cloudMat);
-    puff.position.set(((i % 5) - 2) * 34 + (i % 2) * 10, -4, -55 - i * 14);
-    cloudLayer.add(puff);
-  }
   outsideWorld.add(cloudLayer);
   group.add(outsideWorld);
 

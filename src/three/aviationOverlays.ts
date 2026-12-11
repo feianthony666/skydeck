@@ -11,6 +11,19 @@ import type {
 } from '../types/aviation';
 import {latToMy, lonToMx, MERCATOR_WORLD_M} from './gpuTileLayer';
 
+function wrapListForAnchor(anchorMx: number): number[] {
+  if (anchorMx > 0.62) return [-1, 0, 1, 2];
+  if (anchorMx < 0.38) return [-2, -1, 0, 1];
+  return [-1, 0, 1];
+}
+
+function unwrapNextLon(prevLon: number, nextLon: number): number {
+  let out = nextLon;
+  if (out - prevLon > 180) out -= 360;
+  else if (out - prevLon < -180) out += 360;
+  return out;
+}
+
 export interface AviationHudLabel {
   id: string;
   lat: number;
@@ -238,6 +251,14 @@ export class AviationOverlaysManager {
     };
   }
 
+  public getAtcData(): AtcBoundaryFeature[] {
+    return this.atcData;
+  }
+
+  public getWeatherLayersData(): WeatherLayersResponse | null {
+    return this.wxLayersData;
+  }
+
   public getHudLabels(opts: {
     showAtcBoundaries: boolean;
     showTimeZones: boolean;
@@ -306,7 +327,7 @@ export class AviationOverlaysManager {
 
     const clampLat = (v: number) => THREE.MathUtils.clamp(v, -84.5, 84.5);
 
-    for (const wrapOffset of [-1, 0, 1]) {
+    for (const wrapOffset of wrapListForAnchor(anchorMx)) {
       const bandPts: Array<Array<[number, number]>> = bands.map(() => []);
       const termPts: Array<[number, number]> = [];
       const poleZ = (nightPoleMy - anchorMy) * MERCATOR_WORLD_M;
@@ -412,20 +433,23 @@ export class AviationOverlaysManager {
 
     const domesticVerts: number[] = [];
     const oceanicVerts: number[] = [];
+    const wraps = wrapListForAnchor(anchorMx);
 
     for (const fir of this.atcData) {
       const target = fir.oceanic ? oceanicVerts : domesticVerts;
       for (const ring of fir.rings) {
         for (let i = 0; i < ring.length - 1; i++) {
           const [lat0, lon0] = ring[i];
-          const [lat1, lon1] = ring[i + 1];
-          // Skip antimeridian jump lines
-          if (Math.abs(lon1 - lon0) > 180) continue;
-          const x0 = (lonToMx(lon0) - anchorMx) * MERCATOR_WORLD_M;
+          const [lat1, rawLon1] = ring[i + 1];
+          const lon1 = unwrapNextLon(lon0, rawLon1);
+          const baseX0 = (lonToMx(lon0) - anchorMx) * MERCATOR_WORLD_M;
           const z0 = (latToMy(lat0) - anchorMy) * MERCATOR_WORLD_M;
-          const x1 = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
+          const baseX1 = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
           const z1 = (latToMy(lat1) - anchorMy) * MERCATOR_WORLD_M;
-          target.push(x0, 0.35, z0, x1, 0.35, z1);
+          for (const wrap of wraps) {
+            const shift = wrap * MERCATOR_WORLD_M;
+            target.push(baseX0 + shift, 0.35, z0, baseX1 + shift, 0.35, z1);
+          }
         }
       }
       this.hudFirLabels.push({
@@ -485,26 +509,28 @@ export class AviationOverlaysManager {
     const eastVerts: number[] = [];
     const bothVerts: number[] = [];
     const nodePositions: number[] = [];
+    const wraps = wrapListForAnchor(anchorMx);
 
     for (const trk of this.oceanicData) {
       const target =
         trk.direction === 'east' ? eastVerts : trk.direction === 'west' ? westVerts : bothVerts;
       for (let i = 0; i < trk.points.length; i++) {
         const pt = trk.points[i];
-        const wx = (lonToMx(pt.lon) - anchorMx) * MERCATOR_WORLD_M;
+        const baseWx = (lonToMx(pt.lon) - anchorMx) * MERCATOR_WORLD_M;
         const wz = (latToMy(pt.lat) - anchorMy) * MERCATOR_WORLD_M;
-        nodePositions.push(wx, 0.55, wz);
+        for (const wrap of wraps) {
+          nodePositions.push(baseWx + wrap * MERCATOR_WORLD_M, 0.55, wz);
+        }
 
         if (i < trk.points.length - 1) {
           const nxt = trk.points[i + 1];
-          // Split across antimeridian cleanly for PACOT tracks
-          let lon1 = nxt.lon;
-          if (Math.abs(lon1 - pt.lon) > 180) {
-            lon1 = lon1 > pt.lon ? lon1 - 360 : lon1 + 360;
-          }
-          const nx = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
+          const lon1 = unwrapNextLon(pt.lon, nxt.lon);
+          const baseNx = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
           const nz = (latToMy(nxt.lat) - anchorMy) * MERCATOR_WORLD_M;
-          target.push(wx, 0.5, wz, nx, 0.5, nz);
+          for (const wrap of wraps) {
+            const shift = wrap * MERCATOR_WORLD_M;
+            target.push(baseWx + shift, 0.5, wz, baseNx + shift, 0.5, nz);
+          }
         }
       }
 
@@ -579,25 +605,26 @@ export class AviationOverlaysManager {
     const highAirways = this.enrouteData?.highAirways ?? [];
     const lowAirways = this.enrouteData?.lowAirways ?? [];
     const waypoints = this.enrouteData?.waypoints ?? [];
+    const wraps = wrapListForAnchor(anchorMx);
 
     // 1. High & Low Airways
     if (opts.showHighAirways && highAirways.length > 0) {
       const verts: number[] = [];
       for (const seg of highAirways) {
-        if (Math.abs(seg.toLon - seg.fromLon) > 180) continue;
-        verts.push(
-          (lonToMx(seg.fromLon) - anchorMx) * MERCATOR_WORLD_M,
-          0.4,
-          (latToMy(seg.fromLat) - anchorMy) * MERCATOR_WORLD_M,
-          (lonToMx(seg.toLon) - anchorMx) * MERCATOR_WORLD_M,
-          0.4,
-          (latToMy(seg.toLat) - anchorMy) * MERCATOR_WORLD_M,
-        );
+        const toLon = unwrapNextLon(seg.fromLon, seg.toLon);
+        const x0 = (lonToMx(seg.fromLon) - anchorMx) * MERCATOR_WORLD_M;
+        const z0 = (latToMy(seg.fromLat) - anchorMy) * MERCATOR_WORLD_M;
+        const x1 = (lonToMx(toLon) - anchorMx) * MERCATOR_WORLD_M;
+        const z1 = (latToMy(seg.toLat) - anchorMy) * MERCATOR_WORLD_M;
+        for (const wrap of wraps) {
+          const shift = wrap * MERCATOR_WORLD_M;
+          verts.push(x0 + shift, 0.4, z0, x1 + shift, 0.4, z1);
+        }
         if (this.hudAirwayLabels.length < 28) {
           this.hudAirwayLabels.push({
             id: `awy-${seg.id}`,
             lat: (seg.fromLat + seg.toLat) * 0.5,
-            lon: (seg.fromLon + seg.toLon) * 0.5,
+            lon: (seg.fromLon + toLon) * 0.5,
             text: seg.name,
             kind: 'airway-hi',
           });
@@ -623,20 +650,20 @@ export class AviationOverlaysManager {
     if (opts.showLowAirways && opts.zoom >= 5.2 && lowAirways.length > 0) {
       const verts: number[] = [];
       for (const seg of lowAirways) {
-        if (Math.abs(seg.toLon - seg.fromLon) > 180) continue;
-        verts.push(
-          (lonToMx(seg.fromLon) - anchorMx) * MERCATOR_WORLD_M,
-          0.42,
-          (latToMy(seg.fromLat) - anchorMy) * MERCATOR_WORLD_M,
-          (lonToMx(seg.toLon) - anchorMx) * MERCATOR_WORLD_M,
-          0.42,
-          (latToMy(seg.toLat) - anchorMy) * MERCATOR_WORLD_M,
-        );
+        const toLon = unwrapNextLon(seg.fromLon, seg.toLon);
+        const x0 = (lonToMx(seg.fromLon) - anchorMx) * MERCATOR_WORLD_M;
+        const z0 = (latToMy(seg.fromLat) - anchorMy) * MERCATOR_WORLD_M;
+        const x1 = (lonToMx(toLon) - anchorMx) * MERCATOR_WORLD_M;
+        const z1 = (latToMy(seg.toLat) - anchorMy) * MERCATOR_WORLD_M;
+        for (const wrap of wraps) {
+          const shift = wrap * MERCATOR_WORLD_M;
+          verts.push(x0 + shift, 0.42, z0, x1 + shift, 0.42, z1);
+        }
         if (this.hudAirwayLabels.length < 44) {
           this.hudAirwayLabels.push({
             id: `awy-${seg.id}`,
             lat: (seg.fromLat + seg.toLat) * 0.5,
-            lon: (seg.fromLon + seg.toLon) * 0.5,
+            lon: (seg.fromLon + toLon) * 0.5,
             text: seg.name,
             kind: 'airway-lo',
           });
@@ -666,10 +693,8 @@ export class AviationOverlaysManager {
       const sym: number[] = [];
       for (let i = 0; i < waypoints.length; i++) {
         const wp = waypoints[i];
-        const wx = (lonToMx(wp.lon) - anchorMx) * MERCATOR_WORLD_M;
+        const baseWx = (lonToMx(wp.lon) - anchorMx) * MERCATOR_WORLD_M;
         const wz = (latToMy(wp.lat) - anchorMy) * MERCATOR_WORLD_M;
-        pos.push(wx, 0.55, wz);
-
         const symIdx =
           wp.kind === 'VORTAC' || wp.kind === 'TACAN'
             ? 1
@@ -678,16 +703,13 @@ export class AviationOverlaysManager {
               : wp.kind === 'FIX'
                 ? 3
                 : 0;
-        sym.push(symIdx);
-
-        if (wp.kind === 'NDB') {
-          col.push(0.75, 0.25, 0.65);
-        } else if (wp.kind === 'FIX') {
-          col.push(0.05, 0.65, 0.91);
-        } else if (wp.usage === 'LO') {
-          col.push(0.06, 0.72, 0.5);
-        } else {
-          col.push(0.11, 0.31, 0.85);
+        const cR = wp.kind === 'NDB' ? 0.75 : wp.kind === 'FIX' ? 0.05 : wp.usage === 'LO' ? 0.06 : 0.11;
+        const cG = wp.kind === 'NDB' ? 0.25 : wp.kind === 'FIX' ? 0.65 : wp.usage === 'LO' ? 0.72 : 0.31;
+        const cB = wp.kind === 'NDB' ? 0.65 : wp.kind === 'FIX' ? 0.91 : wp.usage === 'LO' ? 0.5 : 0.85;
+        for (const wrap of wraps) {
+          pos.push(baseWx + wrap * MERCATOR_WORLD_M, 0.55, wz);
+          sym.push(symIdx);
+          col.push(cR, cG, cB);
         }
 
         if (this.hudWaypointLabels.length < 48) {
@@ -754,6 +776,7 @@ export class AviationOverlaysManager {
     if (!enabled || this.timezoneData.length === 0) return;
 
     const verts: number[] = [];
+    const wraps = wrapListForAnchor(anchorMx);
     const seenLabels = new Set<string>();
     const seenIds = new Set<string>();
     for (let idx = 0; idx < this.timezoneData.length; idx++) {
@@ -761,13 +784,16 @@ export class AviationOverlaysManager {
       for (const ring of tz.rings) {
         for (let i = 0; i < ring.length - 1; i++) {
           const [lat0, lon0] = ring[i];
-          const [lat1, lon1] = ring[i + 1];
-          if (Math.abs(lon1 - lon0) > 180) continue;
+          const [lat1, rawLon1] = ring[i + 1];
+          const lon1 = unwrapNextLon(lon0, rawLon1);
           const x0 = (lonToMx(lon0) - anchorMx) * MERCATOR_WORLD_M;
           const z0 = (latToMy(lat0) - anchorMy) * MERCATOR_WORLD_M;
           const x1 = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
           const z1 = (latToMy(lat1) - anchorMy) * MERCATOR_WORLD_M;
-          verts.push(x0, 0.28, z0, x1, 0.28, z1);
+          for (const wrap of wraps) {
+            const shift = wrap * MERCATOR_WORLD_M;
+            verts.push(x0 + shift, 0.28, z0, x1 + shift, 0.28, z1);
+          }
         }
       }
       const lblKey = `${tz.name}|${Math.round(tz.labelLat / 12)}`;
@@ -812,6 +838,7 @@ export class AviationOverlaysManager {
     const data = this.wxLayersData;
     const {wxLayers, zoom, isNightTerrain} = opts;
     if (!data) return;
+    const wraps = wrapListForAnchor(anchorMx);
 
     const drawPolyRing = (coords: Array<[number, number]>, color: string, opacity: number, y: number) => {
       if (coords.length < 2) return;
@@ -819,15 +846,15 @@ export class AviationOverlaysManager {
       for (let i = 0; i < coords.length; i++) {
         const a = coords[i];
         const b = coords[(i + 1) % coords.length];
-        if (Math.abs(b[1] - a[1]) > 180) continue;
-        verts.push(
-          (lonToMx(a[1]) - anchorMx) * MERCATOR_WORLD_M,
-          y,
-          (latToMy(a[0]) - anchorMy) * MERCATOR_WORLD_M,
-          (lonToMx(b[1]) - anchorMx) * MERCATOR_WORLD_M,
-          y,
-          (latToMy(b[0]) - anchorMy) * MERCATOR_WORLD_M,
-        );
+        const bLon = unwrapNextLon(a[1], b[1]);
+        const x0 = (lonToMx(a[1]) - anchorMx) * MERCATOR_WORLD_M;
+        const z0 = (latToMy(a[0]) - anchorMy) * MERCATOR_WORLD_M;
+        const x1 = (lonToMx(bLon) - anchorMx) * MERCATOR_WORLD_M;
+        const z1 = (latToMy(b[0]) - anchorMy) * MERCATOR_WORLD_M;
+        for (const wrap of wraps) {
+          const shift = wrap * MERCATOR_WORLD_M;
+          verts.push(x0 + shift, y, z0, x1 + shift, y, z1);
+        }
       }
       if (verts.length === 0) return;
       const geo = new THREE.BufferGeometry();
@@ -852,13 +879,15 @@ export class AviationOverlaysManager {
         if (fz.coords && fz.coords.length >= 2) {
           drawPolyRing(fz.coords, isNightTerrain ? '#CBD5E1' : '#64748B', 0.72, 0.65);
           if (fz.coords.length >= 3) {
-            const shapePts = fz.coords.map(
-              ([la, lo]) =>
-                new THREE.Vector2(
-                  (lonToMx(lo) - anchorMx) * MERCATOR_WORLD_M,
-                  -(latToMy(la) - anchorMy) * MERCATOR_WORLD_M,
-                ),
-            );
+            let prevLo = fz.coords[0][1];
+            const shapePts = fz.coords.map(([la, lo], i) => {
+              const uLo = i === 0 ? lo : unwrapNextLon(prevLo, lo);
+              prevLo = uLo;
+              return new THREE.Vector2(
+                (lonToMx(uLo) - anchorMx) * MERCATOR_WORLD_M,
+                -(latToMy(la) - anchorMy) * MERCATOR_WORLD_M,
+              );
+            });
             try {
               const shape = new THREE.Shape(shapePts);
               const geo = new THREE.ShapeGeometry(shape);
@@ -871,10 +900,12 @@ export class AviationOverlaysManager {
                 depthTest: false,
                 depthWrite: false,
               });
-              const mesh = new THREE.Mesh(geo, mat);
-              mesh.position.y = 0.52;
-              mesh.renderOrder = -9;
-              this.wxGroup.add(mesh);
+              for (const wrap of wraps) {
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.position.set(wrap * MERCATOR_WORLD_M, 0.52, 0);
+                mesh.renderOrder = -9;
+                this.wxGroup.add(mesh);
+              }
             } catch {
               // ignore degenerate polygon
             }
@@ -907,7 +938,7 @@ export class AviationOverlaysManager {
         const dirDeg = useUpper && wp.upperSpeedKts > 0 ? wp.upperDirDeg : wp.surfaceDirDeg;
         if (spd <= 2) continue;
 
-        const cx = (lonToMx(wp.lon) - anchorMx) * MERCATOR_WORLD_M;
+        const baseCx = (lonToMx(wp.lon) - anchorMx) * MERCATOR_WORLD_M;
         const cz = (latToMy(wp.lat) - anchorMy) * MERCATOR_WORLD_M;
         const ang = THREE.MathUtils.degToRad(dirDeg);
         // Wind barb staff points INTO the wind (direction from)
@@ -917,38 +948,41 @@ export class AviationOverlaysManager {
         const px = Math.cos(ang);
         const pz = Math.sin(ang);
 
-        const ex = cx + dx * staffLen;
-        const ez = cz + dz * staffLen;
-        barbVerts.push(cx, 0.85, cz, ex, 0.85, ez);
+        for (const wrap of wraps) {
+          const cx = baseCx + wrap * MERCATOR_WORLD_M;
+          const ex = cx + dx * staffLen;
+          const ez = cz + dz * staffLen;
+          barbVerts.push(cx, 0.85, cz, ex, 0.85, ez);
 
-        let rem = Math.round(spd / 5) * 5;
-        let frac = 1.0;
-        while (rem >= 50 && frac > 0.2) {
-          const bx = cx + dx * staffLen * frac;
-          const bz = cz + dz * staffLen * frac;
-          const tx = bx + px * tickLen * 1.15 - dx * staffLen * 0.14;
-          const tz = bz + pz * tickLen * 1.15 - dz * staffLen * 0.14;
-          const nx = cx + dx * staffLen * (frac - 0.18);
-          const nz = cz + dz * staffLen * (frac - 0.18);
-          barbVerts.push(bx, 0.85, bz, tx, 0.85, tz, tx, 0.85, tz, nx, 0.85, nz);
-          rem -= 50;
-          frac -= 0.24;
-        }
-        while (rem >= 10 && frac > 0.15) {
-          const bx = cx + dx * staffLen * frac;
-          const bz = cz + dz * staffLen * frac;
-          const tx = bx + px * tickLen + dx * staffLen * 0.08;
-          const tz = bz + pz * tickLen + dz * staffLen * 0.08;
-          barbVerts.push(bx, 0.85, bz, tx, 0.85, tz);
-          rem -= 10;
-          frac -= 0.14;
-        }
-        if (rem >= 5 && frac > 0.1) {
-          const bx = cx + dx * staffLen * frac;
-          const bz = cz + dz * staffLen * frac;
-          const tx = bx + px * tickLen * 0.55 + dx * staffLen * 0.04;
-          const tz = bz + pz * tickLen * 0.55 + dz * staffLen * 0.04;
-          barbVerts.push(bx, 0.85, bz, tx, 0.85, tz);
+          let rem = Math.round(spd / 5) * 5;
+          let frac = 1.0;
+          while (rem >= 50 && frac > 0.2) {
+            const bx = cx + dx * staffLen * frac;
+            const bz = cz + dz * staffLen * frac;
+            const tx = bx + px * tickLen * 1.15 - dx * staffLen * 0.14;
+            const tz = bz + pz * tickLen * 1.15 - dz * staffLen * 0.14;
+            const nx = cx + dx * staffLen * (frac - 0.18);
+            const nz = cz + dz * staffLen * (frac - 0.18);
+            barbVerts.push(bx, 0.85, bz, tx, 0.85, tz, tx, 0.85, tz, nx, 0.85, nz);
+            rem -= 50;
+            frac -= 0.24;
+          }
+          while (rem >= 10 && frac > 0.15) {
+            const bx = cx + dx * staffLen * frac;
+            const bz = cz + dz * staffLen * frac;
+            const tx = bx + px * tickLen + dx * staffLen * 0.08;
+            const tz = bz + pz * tickLen + dz * staffLen * 0.08;
+            barbVerts.push(bx, 0.85, bz, tx, 0.85, tz);
+            rem -= 10;
+            frac -= 0.14;
+          }
+          if (rem >= 5 && frac > 0.1) {
+            const bx = cx + dx * staffLen * frac;
+            const bz = cz + dz * staffLen * frac;
+            const tx = bx + px * tickLen * 0.55 + dx * staffLen * 0.04;
+            const tz = bz + pz * tickLen * 0.55 + dz * staffLen * 0.04;
+            barbVerts.push(bx, 0.85, bz, tx, 0.85, tz);
+          }
         }
       }
       if (barbVerts.length > 0) {
@@ -969,6 +1003,42 @@ export class AviationOverlaysManager {
     }
 
     // 4. Hazard Point Markers (Volcanic Eruptions, PIREPs/AIREPs, Lightning, METAR Fog)
+    const volcanicItems = data.volcanic ?? [];
+    if (wxLayers.volcanic && volcanicItems.length > 0) {
+      const ringVerts: number[] = [];
+      const pxToM = MERCATOR_WORLD_M / (256 * Math.pow(2, zoom));
+      const rOuter = 13 * pxToM;
+      for (const mk of volcanicItems) {
+        const baseVx = (lonToMx(mk.lon) - anchorMx) * MERCATOR_WORLD_M;
+        const vz = (latToMy(mk.lat) - anchorMy) * MERCATOR_WORLD_M;
+        for (const wrap of wraps) {
+          const vx = baseVx + wrap * MERCATOR_WORLD_M;
+          // Sharp hazard diamond halo around each active volcano
+          ringVerts.push(
+            vx, 1.2, vz - rOuter, vx + rOuter, 1.2, vz,
+            vx + rOuter, 1.2, vz, vx, 1.2, vz + rOuter,
+            vx, 1.2, vz + rOuter, vx - rOuter, 1.2, vz,
+            vx - rOuter, 1.2, vz, vx, 1.2, vz - rOuter,
+          );
+        }
+      }
+      if (ringVerts.length > 0) {
+        const rGeo = new THREE.BufferGeometry();
+        rGeo.setAttribute('position', new THREE.Float32BufferAttribute(ringVerts, 3));
+        const rMat = new THREE.LineBasicMaterial({
+          color: '#FB923C',
+          transparent: true,
+          opacity: 0.95,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const rSegs = new THREE.LineSegments(rGeo, rMat);
+        rSegs.renderOrder = -4;
+        rSegs.frustumCulled = false;
+        this.wxGroup.add(rSegs);
+      }
+    }
+
     const ptGroups: Array<{
       enabled: boolean;
       items: WeatherLayersResponse['pireps'];
@@ -976,7 +1046,7 @@ export class AviationOverlaysManager {
       size: number;
       hudKind: AviationHudLabel['kind'];
     }> = [
-      {enabled: wxLayers.volcanic, items: data.volcanic ?? [], color: '#F97316', size: 11, hudKind: 'wx-volc'},
+      {enabled: wxLayers.volcanic, items: volcanicItems, color: '#EA580C', size: 13, hudKind: 'wx-volc'},
       {enabled: wxLayers.airepsPireps, items: data.pireps ?? [], color: '#38BDF8', size: 8, hudKind: 'wx-pirep'},
       {enabled: wxLayers.lightning, items: data.lightning ?? [], color: '#FACC15', size: 9, hudKind: 'wx-ltg'},
       {enabled: wxLayers.fog, items: fogZones, color: '#94A3B8', size: 8, hudKind: 'wx-fog'},
@@ -986,12 +1056,12 @@ export class AviationOverlaysManager {
       if (!grp.enabled || grp.items.length === 0) continue;
       const pos: number[] = [];
       for (const mk of grp.items) {
-        pos.push(
-          (lonToMx(mk.lon) - anchorMx) * MERCATOR_WORLD_M,
-          1.15,
-          (latToMy(mk.lat) - anchorMy) * MERCATOR_WORLD_M,
-        );
-        if (this.hudWxLabels.length < 36) {
+        const baseX = (lonToMx(mk.lon) - anchorMx) * MERCATOR_WORLD_M;
+        const z = (latToMy(mk.lat) - anchorMy) * MERCATOR_WORLD_M;
+        for (const wrap of wraps) {
+          pos.push(baseX + wrap * MERCATOR_WORLD_M, 1.25, z);
+        }
+        if (this.hudWxLabels.length < 56) {
           this.hudWxLabels.push({
             id: `wx-${mk.id}`,
             lat: mk.lat,
@@ -1011,7 +1081,7 @@ export class AviationOverlaysManager {
         depthWrite: false,
       });
       const pts = new THREE.Points(geo, mat);
-      pts.renderOrder = -5;
+      pts.renderOrder = grp.hudKind === 'wx-volc' ? -4 : -5;
       pts.frustumCulled = false;
       this.wxGroup.add(pts);
     }

@@ -1,5 +1,5 @@
 import {AIRPORT_CATALOG} from '../data/aviationCatalog';
-import {loadAirfieldsPack} from './airfieldsPackClient';
+import {getPackedAirfieldSync, loadAirfieldsPack} from './airfieldsPackClient';
 import {loadNavCache, saveNavCache} from './offlineStore';
 import type {
   AircraftPhoto,
@@ -28,8 +28,10 @@ import type {
   SafetyRecordResponse,
   SigmetHazard,
   TaxiwaySegment,
+  TfrRegion,
   TimeZoneBoundaryFeature,
   TrailPoint,
+  WeatherHazardMarker,
   WeatherLayersResponse,
 } from '../types/aviation';
 import {
@@ -2303,7 +2305,12 @@ function parseDirectSigmetList(features: Array<Record<string, unknown>>, source:
   return out;
 }
 
-async function fetchDirectHazards(): Promise<{sigmets: SigmetHazard[]; rainviewer: RainViewerMeta | null; cached: boolean}> {
+async function fetchDirectHazards(): Promise<{
+  sigmets: SigmetHazard[];
+  tfrs: TfrRegion[];
+  rainviewer: RainViewerMeta | null;
+  cached: boolean;
+}> {
   const awcFetch = async (url: string) =>
     isNoWorkerModePreferred()
       ? null
@@ -2337,7 +2344,7 @@ async function fetchDirectHazards(): Promise<{sigmets: SigmetHazard[]; rainviewe
     const frames = [...(rvJson.radar?.past ?? []), ...(rvJson.radar?.nowcast ?? [])].slice(-8);
     if (frames.length > 0) rainviewer = {host: rvJson.host, frames};
   }
-  return {sigmets, rainviewer, cached: false};
+  return {sigmets, tfrs: [], rainviewer, cached: false};
 }
 
 async function fetchDirectDisruptions(): Promise<{items: AirportDisruption[]; sources: string[]; cached: boolean}> {
@@ -2581,7 +2588,7 @@ async function fetchDirectWeatherLayers(params: URLSearchParams): Promise<Weathe
   const awcFetch = <T>(url: string) =>
     isNoWorkerModePreferred() ? Promise.resolve(null) : fetchJsonViaCorsRelay<T>(url, 5500);
 
-  const [omJson, pirepJson, isigmetJson, airsigmetJson, metarJson] = await Promise.all([
+  const [omJson, pirepJson, isigmetJson, airsigmetJson, metarJson, usgsElevated] = await Promise.all([
     fetchNativeCorsJson<unknown>(
       `https://api.open-meteo.com/v1/forecast?latitude=${sampleLats.join(',')}&longitude=${sampleLons.join(',')}&current=wind_speed_10m,wind_direction_10m,cloud_cover,precipitation,visibility,weather_code&hourly=wind_speed_250hPa,wind_direction_250hPa&wind_speed_unit=kn&forecast_days=1`,
       6000,
@@ -2598,6 +2605,10 @@ async function fetchDirectWeatherLayers(params: URLSearchParams): Promise<Weathe
     awcFetch<Array<Record<string, unknown>>>(
       `https://aviationweather.gov/api/data/metar?format=json&bbox=${clampedBbox}&hours=1`,
     ),
+    fetchNativeCorsJson<Array<Record<string, unknown>>>(
+      'https://volcanoes.usgs.gov/hans-public/api/volcano/getElevatedVolcanoes',
+      4500,
+    ),
   ]);
 
   const data = parseWeatherLayersPayload({
@@ -2611,6 +2622,48 @@ async function fetchDirectWeatherLayers(params: URLSearchParams): Promise<Weathe
     latSpan,
     lonSpan,
   });
+
+  if (Array.isArray(usgsElevated) && usgsElevated.length > 0) {
+    const resolvedVolcs = await Promise.allSettled(
+      usgsElevated.slice(0, 14).map(async (v): Promise<WeatherHazardMarker | null> => {
+        const vnum = String(v.vnum ?? '').trim();
+        if (!vnum) return null;
+        const meta = await fetchNativeCorsJson<Record<string, unknown>>(
+          `https://volcanoes.usgs.gov/hans-public/api/volcano/getVolcano/${encodeURIComponent(vnum)}`,
+          3000,
+        );
+        const lat = Number(meta?.latitude);
+        const lon = Number(meta?.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+        const colorCode = String(v.color_code ?? 'YELLOW').toUpperCase();
+        const alertLevel = String(v.alert_level ?? 'ADVISORY').toUpperCase();
+        const elevM = Number.isFinite(Number(meta?.elevation_meters)) ? Number(meta?.elevation_meters) : undefined;
+        return {
+          id: `usgs-${vnum}`,
+          kind: 'volcanic',
+          lat,
+          lon,
+          title: `${String(meta?.volcano_name ?? v.volcano_name ?? vnum)} (${colorCode})`,
+          detail: `${alertLevel} · Aviation Color Code ${colorCode}`,
+          altFt: elevM ? Math.round(elevM * 3.28084) : undefined,
+          severity: colorCode === 'RED' ? 'EXT' : colorCode === 'ORANGE' ? 'SEV' : 'MOD',
+          region: meta?.region ? String(meta.region) : undefined,
+          observatory: meta?.obs_fullname ? String(meta.obs_fullname) : v.obs_fullname ? String(v.obs_fullname) : 'USGS HANS',
+          alertLevel,
+          colorCode,
+          elevationM: elevM,
+          validFrom: v.sent_utc ? String(v.sent_utc) : undefined,
+          link: v.notice_url ? String(v.notice_url) : undefined,
+          source: 'USGS HANS',
+        };
+      }),
+    );
+    for (const rv of resolvedVolcs) {
+      if (rv.status === 'fulfilled' && rv.value) {
+        data.volcanic.push(rv.value);
+      }
+    }
+  }
 
   if (browserWxLayersCache.size > 32) {
     const oldest = browserWxLayersCache.keys().next().value;
@@ -2660,6 +2713,38 @@ async function handleStaticRoute(path: string, params: URLSearchParams): Promise
   }
   if (path === '/api/flight-playback') {
     return fetchDirectFlightPlayback(params);
+  }
+  if (path === '/api/surface/batch') {
+    const rawList = (params.get('icaos') ?? '')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+      .slice(0, 48);
+    await loadAirfieldsPack().catch(() => null);
+    const items: Record<string, AirfieldSurfaceData> = {};
+    for (const code of rawList) {
+      const packed = getPackedAirfieldSync(code);
+      if (packed && packed.runways.length > 0) {
+        items[code] = packed;
+        continue;
+      }
+      const cat = AIRPORT_CATALOG.find((a) => a.icao === code || a.iata === code);
+      const curated = buildCuratedSeedSurface(cat?.icao ?? code);
+      if (curated.length > 0 && cat) {
+        items[code] = {
+          icao: cat.icao,
+          iata: cat.iata,
+          lat: cat.lat,
+          lon: cat.lon,
+          aprons: [],
+          runways: curated,
+          taxiways: [],
+          gates: [],
+          source: 'catalog',
+        };
+      }
+    }
+    return {items};
   }
   if (path === '/api/surface') {
     return fetchDirectSurface(params);
@@ -2835,14 +2920,17 @@ export async function apiFetchJson<T>(inputUrl: string, signal?: AbortSignal): P
     }
   }
 
-  const backendAvailable = await hasLiveBackend();
-  if (!backendAvailable) {
+  if (isStaticHostingMode()) {
     return (await handleStaticRoute(cleanPath, params)) as T;
   }
 
   try {
     const relUrl = `.${cleanPath}${parsed.search}`;
-    const res = await fetch(relUrl, signal ? {signal} : undefined);
+    const liveTimeout = cleanPath === '/api/flights' ? 6800 : 8500;
+    const fetchSig = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(liveTimeout)])
+      : AbortSignal.timeout(liveTimeout);
+    const res = await fetch(relUrl, {signal: fetchSig});
     const ct = res.headers.get('content-type') ?? '';
     if (res.status === 404 || !ct.includes('application/json')) {
       staticHostingDetected = true;

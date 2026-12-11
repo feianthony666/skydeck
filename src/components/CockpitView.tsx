@@ -69,39 +69,39 @@ const CAMERA_PRESET_DEFS: Record<
 > = {
   captain: {
     label: 'Captain',
-    pos: [-0.56, 1.44, 0.04],
-    look: [-0.46, 1.16, -8.5],
-    fov: 64,
+    pos: [-0.56, 1.46, 0.04],
+    look: [-0.46, 1.24, -10.0],
+    fov: 66,
   },
   hud: {
     label: 'HUD / MCP',
     pos: [-0.60, 1.45, -0.32],
     look: [-0.56, 1.38, -6.0],
-    fov: 52,
+    fov: 54,
   },
   overhead: {
     label: 'Overhead',
     pos: [0.0, 1.24, -0.05],
     look: [0.0, 2.08, -0.45],
-    fov: 58,
+    fov: 62,
   },
   pedestal: {
     label: 'Pedestal',
     pos: [0.0, 1.35, 0.25],
     look: [0.0, 0.65, -0.68],
-    fov: 58,
+    fov: 62,
   },
   wing: {
     label: 'Wing View',
-    pos: [-1.85, 1.35, 2.6],
-    look: [-13.5, 0.45, 7.6],
-    fov: 62,
+    pos: [-1.95, 1.42, 2.3],
+    look: [-14.2, 0.35, 8.2],
+    fov: 66,
   },
   chase: {
     label: 'Chase',
-    pos: [0.0, 3.8, 17.5],
-    look: [0.0, 0.85, -3.5],
-    fov: 56,
+    pos: [0.0, 4.8, 25.0],
+    look: [0.0, 1.3, -2.5],
+    fov: 58,
   },
 };
 
@@ -153,6 +153,7 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
   }, [activeFlight, airports]);
 
   const [cameraPreset, setCameraPreset] = useState<CockpitCameraPreset>('captain');
+  const [fovDegDisplay, setFovDegDisplay] = useState<number>(CAMERA_PRESET_DEFS.captain.fov);
   const [timeMode, setTimeMode] = useState<EnvTimeMode>(isDarkTheme ? 'night' : 'day');
   const [weatherMode, setWeatherMode] = useState<EnvWeatherMode>('metar');
   const [aiBuildingsEnabled, setAiBuildingsEnabled] = useState(true);
@@ -163,6 +164,8 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
   const flightsRef = useRef(flights);
   const weatherRef = useRef(nearestWeather);
   const camPresetRef = useRef(cameraPreset);
+  const targetFovRef = useRef<number>(CAMERA_PRESET_DEFS.captain.fov);
+  const resetLookSeqRef = useRef(0);
   const timeModeRef = useRef(timeMode);
   const weatherModeRef = useRef(weatherMode);
   const aiBuildingsRef = useRef(aiBuildingsEnabled);
@@ -178,6 +181,9 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
   }, [nearestWeather]);
   useEffect(() => {
     camPresetRef.current = cameraPreset;
+    const baseFov = CAMERA_PRESET_DEFS[cameraPreset].fov;
+    targetFovRef.current = baseFov;
+    setFovDegDisplay(baseFov);
   }, [cameraPreset]);
   useEffect(() => {
     timeModeRef.current = timeMode;
@@ -189,10 +195,24 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
     aiBuildingsRef.current = aiBuildingsEnabled;
   }, [aiBuildingsEnabled]);
 
+  const adjustFov = (deltaDeg: number) => {
+    const next = Math.round(THREE.MathUtils.clamp(targetFovRef.current + deltaDeg, 24, 105));
+    targetFovRef.current = next;
+    setFovDegDisplay(next);
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       if (e.key === 'h' || e.key === 'H') setDockCollapsed((v) => !v);
+      else if (e.key === '=' || e.key === '+' || e.key === '[') adjustFov(-4);
+      else if (e.key === '-' || e.key === '_' || e.key === ']') adjustFov(4);
+      else if (e.key === '0' || e.key === 'r' || e.key === 'R') {
+        const baseFov = CAMERA_PRESET_DEFS[camPresetRef.current].fov;
+        targetFovRef.current = baseFov;
+        setFovDegDisplay(baseFov);
+        resetLookSeqRef.current++;
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -203,6 +223,7 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    const initFlight = activeFlightRef.current;
 
     const isSoftwareGl = (() => {
       const probe = document.createElement('canvas').getContext('webgl2');
@@ -237,10 +258,10 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
     pmrem.dispose();
 
     const camera = new THREE.PerspectiveCamera(
-      64,
+      targetFovRef.current,
       Math.max(1, host.clientWidth) / Math.max(1, host.clientHeight),
       0.12,
-      45000,
+      85000,
     );
 
     // 1. MSFS / X-Plane 12 Atmospheric Scattering + Clouds + Precip + Sun/Moon ShadowMap
@@ -309,46 +330,57 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
     ownshipGroup.add(camera);
 
     const avionics = createAvionicsTextures(maxAniso);
-    const initFlight = activeFlightRef.current;
-    const initCode = (initFlight?.aircraftType || 'A320').toUpperCase();
-    const isAirbus = initCode.startsWith('A') || initCode.startsWith('C9');
-    const initLivery = resolveAirlineLivery(initFlight?.airlineIcao || 'UAL', initFlight?.callsign || 'UAL1');
-    const initSpecial = resolveSpecialLivery(initFlight?.registration, initFlight?.callsign);
-    const livTex = acquireCompositedLiveryTexture(
-      initFlight?.aircraftType || 'A320',
-      initLivery.icao,
-      initFlight?.callsign || 'UAL1',
-      maxAniso,
-    );
+    const buildOwnshipModel = (f: LiveFlight | null) => {
+      const code = (f?.aircraftType || 'A320').toUpperCase();
+      const isBus = code.startsWith('A') || code.startsWith('C9');
+      const livInfo = resolveAirlineLivery(f?.airlineIcao || 'UAL', f?.callsign || 'UAL1');
+      const spInfo = resolveSpecialLivery(f?.registration, f?.callsign);
+      const tex = acquireCompositedLiveryTexture(
+        f?.aircraftType || 'A320',
+        livInfo.icao,
+        f?.callsign || 'UAL1',
+        maxAniso,
+      );
+      const refs = buildFlightDeckCockpit(avionics, isBus, {
+        fuselageTex: tex.texture,
+        primaryHex: spInfo?.primaryHex || livInfo.tailHex || '#1E3A8A',
+        accentHex: spInfo?.accentHex || livInfo.accentHex || '#38BDF8',
+      });
+      refs.exteriorShell.traverse((obj) => {
+        const m = obj as THREE.Mesh;
+        if (m.isMesh) {
+          m.castShadow = true;
+          m.receiveShadow = true;
+        }
+      });
+      return {refs, tex, sig: `${isBus ? 'A' : 'B'}|${livInfo.icao}|${spInfo?.theme ?? 'std'}`};
+    };
 
-    const cockpitRefs = buildFlightDeckCockpit(avionics, isAirbus, {
-      fuselageTex: livTex.texture,
-      primaryHex: initSpecial?.primaryHex || initLivery.tailHex || '#1E3A8A',
-      accentHex: initSpecial?.accentHex || initLivery.accentHex || '#38BDF8',
-    });
-    cockpitRefs.exteriorShell.traverse((obj) => {
-      const m = obj as THREE.Mesh;
-      if (m.isMesh) {
-        m.castShadow = true;
-        m.receiveShadow = true;
-      }
-    });
+    let ownshipBundle = buildOwnshipModel(initFlight);
+    let cockpitRefs = ownshipBundle.refs;
+    let livTex = ownshipBundle.tex;
+    let lastOwnshipSig = ownshipBundle.sig;
     ownshipGroup.add(cockpitRefs.group);
 
-    // Drag Head-Look & Wheel Zoom inside cockpit
+    // Drag Head-Look (spherical yaw/pitch) & Wheel FOV inside cockpit
     let yawOffset = 0;
     let pitchOffset = 0;
     let targetYawOffset = 0;
     let targetPitchOffset = 0;
-    let fovDelta = 0;
     let dragging = false;
     let prevX = 0;
     let prevY = 0;
+    let lastResetSeq = resetLookSeqRef.current;
 
     const onPointerDown = (e: PointerEvent) => {
       dragging = true;
       prevX = e.clientX;
       prevY = e.clientY;
+      try {
+        domEl.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
     };
     const onPointerMove = (e: PointerEvent) => {
       if (!dragging) return;
@@ -356,21 +388,43 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       const dy = e.clientY - prevY;
       prevX = e.clientX;
       prevY = e.clientY;
-      targetYawOffset = THREE.MathUtils.clamp(targetYawOffset - dx * 0.0045, -2.4, 2.4);
-      targetPitchOffset = THREE.MathUtils.clamp(targetPitchOffset - dy * 0.0035, -0.9, 0.9);
+      targetYawOffset = THREE.MathUtils.clamp(targetYawOffset - dx * 0.0052, -Math.PI, Math.PI);
+      targetPitchOffset = THREE.MathUtils.clamp(targetPitchOffset - dy * 0.0045, -1.25, 1.25);
     };
-    const onPointerUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
       dragging = false;
+      try {
+        domEl.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
     };
     const onWheel = (e: WheelEvent) => {
-      fovDelta = THREE.MathUtils.clamp(fovDelta + e.deltaY * 0.03, -24, 20);
+      e.preventDefault();
+      e.stopPropagation();
+      const normDy =
+        e.deltaMode === 1 ? e.deltaY * 24 : e.deltaMode === 2 ? e.deltaY * 180 : e.deltaY;
+      const step = THREE.MathUtils.clamp(normDy * 0.045, -8, 8);
+      const next = THREE.MathUtils.clamp(targetFovRef.current + step, 24, 105);
+      targetFovRef.current = next;
+      setFovDegDisplay(Math.round(next));
+    };
+    const onDblClick = () => {
+      targetYawOffset = 0;
+      targetPitchOffset = 0;
+      const baseFov = CAMERA_PRESET_DEFS[camPresetRef.current].fov;
+      targetFovRef.current = baseFov;
+      setFovDegDisplay(baseFov);
     };
 
     const domEl = renderer.domElement;
+    domEl.style.touchAction = 'none';
     domEl.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
-    domEl.addEventListener('wheel', onWheel, {passive: true});
+    window.addEventListener('pointercancel', onPointerUp);
+    domEl.addEventListener('wheel', onWheel, {passive: false});
+    domEl.addEventListener('dblclick', onDblClick);
 
     const onResize = () => {
       const w = host.clientWidth || window.innerWidth;
@@ -394,13 +448,13 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       const key = `${lat.toFixed(1)}|${lon.toFixed(1)}`;
       if (key === loadedTerrainKey) return;
       loadedTerrainKey = key;
-      const spanDeg = 0.42;
-      const grid = await fetchTerrainElevationGrid(lat, lon, spanDeg, 16);
+      const spanDeg = 0.72;
+      const grid = await fetchTerrainElevationGrid(lat, lon, spanDeg, 20);
       if (disposed) return;
 
       const N = grid.gridN;
       const mScale = mercatorScaleAtLat(lat);
-      const planeSizeM = 28000;
+      const planeSizeM = 58000;
       const geo = new THREE.PlaneGeometry(planeSizeM, planeSizeM, N - 1, N - 1);
       geo.rotateX(-Math.PI / 2);
 
@@ -488,13 +542,36 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       const nowMs = Date.now();
       const rawFlight = activeFlightRef.current;
 
-      // Preset change resets drag look gently
+      // Preset change or reset gently centers drag look
       const curPreset = camPresetRef.current;
       if (curPreset !== lastPreset) {
         lastPreset = curPreset;
         targetYawOffset = 0;
         targetPitchOffset = 0;
-        fovDelta = 0;
+      }
+      if (resetLookSeqRef.current !== lastResetSeq) {
+        lastResetSeq = resetLookSeqRef.current;
+        targetYawOffset = 0;
+        targetPitchOffset = 0;
+      }
+
+      // Hot-swap cockpit geometry/livery cleanly if active flight changes without tearing down WebGL!
+      if (rawFlight) {
+        const cCode = (rawFlight.aircraftType || 'A320').toUpperCase();
+        const isBus = cCode.startsWith('A') || cCode.startsWith('C9');
+        const livInfo = resolveAirlineLivery(rawFlight.airlineIcao || 'UAL', rawFlight.callsign || 'UAL1');
+        const spInfo = resolveSpecialLivery(rawFlight.registration, rawFlight.callsign);
+        const nextSig = `${isBus ? 'A' : 'B'}|${livInfo.icao}|${spInfo?.theme ?? 'std'}`;
+        if (nextSig !== lastOwnshipSig) {
+          ownshipGroup.remove(cockpitRefs.group);
+          cockpitRefs.dispose();
+          livTex.release();
+          ownshipBundle = buildOwnshipModel(rawFlight);
+          cockpitRefs = ownshipBundle.refs;
+          livTex = ownshipBundle.tex;
+          lastOwnshipSig = ownshipBundle.sig;
+          ownshipGroup.add(cockpitRefs.group);
+        }
       }
 
       const simFlight: LiveFlight = rawFlight
@@ -613,13 +690,13 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
         fb.rotation.z += dt * (simFlight.onGround ? 14 : 38);
       }
 
-      // Camera preset damping + drag look
+      // Camera preset damping + universal spherical (yaw, pitch) drag head-look + FOV control
       const pDef = CAMERA_PRESET_DEFS[curPreset];
       camTargetPos.set(pDef.pos[0], pDef.pos[1], pDef.pos[2]);
       camLookTarget.set(pDef.look[0], pDef.look[1], pDef.look[2]);
 
-      yawOffset = THREE.MathUtils.damp(yawOffset, targetYawOffset, 8, dt);
-      pitchOffset = THREE.MathUtils.damp(pitchOffset, targetPitchOffset, 8, dt);
+      yawOffset = THREE.MathUtils.damp(yawOffset, targetYawOffset, 10, dt);
+      pitchOffset = THREE.MathUtils.damp(pitchOffset, targetPitchOffset, 10, dt);
 
       camCurPos.x = THREE.MathUtils.damp(camCurPos.x, camTargetPos.x, 9, dt);
       camCurPos.y = THREE.MathUtils.damp(camCurPos.y, camTargetPos.y, 9, dt);
@@ -630,19 +707,24 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       camCurLook.z = THREE.MathUtils.damp(camCurLook.z, camLookTarget.z, 9, dt);
 
       camera.position.copy(camCurPos);
-      // Apply offset head-look around camera position
       const dx = camCurLook.x - camCurPos.x;
       const dy = camCurLook.y - camCurPos.y;
       const dz = camCurLook.z - camCurPos.z;
-      const cy = Math.cos(yawOffset);
-      const sy = Math.sin(yawOffset);
-      const rx = dx * cy - dz * sy;
-      const rz = dx * sy + dz * cy;
-      camera.lookAt(camCurPos.x + rx, camCurPos.y + dy + pitchOffset * 4.5, camCurPos.z + rz);
+      const len = Math.max(0.01, Math.hypot(dx, dy, dz));
+      const baseYaw = Math.atan2(dx, dz);
+      const basePitch = Math.asin(THREE.MathUtils.clamp(dy / len, -0.99, 0.99));
+      const effYaw = baseYaw - yawOffset;
+      const effPitch = THREE.MathUtils.clamp(basePitch + pitchOffset, -1.42, 1.42);
+      const cosP = Math.cos(effPitch);
+      camera.lookAt(
+        camCurPos.x + Math.sin(effYaw) * cosP * 10,
+        camCurPos.y + Math.sin(effPitch) * 10,
+        camCurPos.z + Math.cos(effYaw) * cosP * 10,
+      );
 
-      const targetFov = THREE.MathUtils.clamp(pDef.fov + fovDelta, 34, 88);
-      if (Math.abs(camera.fov - targetFov) > 0.08) {
-        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 9, dt);
+      const targetFov = THREE.MathUtils.clamp(targetFovRef.current, 24, 105);
+      if (Math.abs(camera.fov - targetFov) > 0.05) {
+        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 12, dt);
         camera.updateProjectionMatrix();
       }
 
@@ -780,7 +862,9 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       domEl.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
       domEl.removeEventListener('wheel', onWheel);
+      domEl.removeEventListener('dblclick', onDblClick);
 
       for (const h of trafficHandles.values()) {
         trafficRoot.remove(h.group);
@@ -799,7 +883,7 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       renderer.dispose();
       if (domEl.parentElement === host) host.removeChild(domEl);
     };
-  }, [activeFlight?.id, activeFlight?.aircraftType, activeFlight?.airlineIcao]);
+  }, []);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#060B16] select-none">
@@ -867,7 +951,7 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
           ) : (
             <div className="rounded-2xl border border-slate-700/85 bg-[#09101D]/92 px-3 py-2.5 shadow-2xl space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                {/* Camera Presets */}
+                {/* Camera Presets & FOV Controls */}
                 <div className="flex flex-wrap items-center gap-1">
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 mr-1">
                     <Camera className="w-3.5 h-3.5 text-sky-400" />
@@ -887,6 +971,38 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
                       {CAMERA_PRESET_DEFS[p].label}
                     </button>
                   ))}
+
+                  <div className="ml-1 inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => adjustFov(-6)}
+                      title="Zoom in / Narrow FOV (+)"
+                      className="px-1.5 py-0.5 rounded hover:bg-slate-700 cursor-pointer"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const baseFov = CAMERA_PRESET_DEFS[cameraPreset].fov;
+                        targetFovRef.current = baseFov;
+                        setFovDegDisplay(baseFov);
+                        resetLookSeqRef.current++;
+                      }}
+                      title="Reset FOV & Center Look (R / Double-Click)"
+                      className="px-1 text-sky-300 hover:text-white cursor-pointer tabular-nums"
+                    >
+                      FOV {fovDegDisplay}°
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => adjustFov(6)}
+                      title="Zoom out / Widen FOV (-)"
+                      className="px-1.5 py-0.5 rounded hover:bg-slate-700 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
                 </div>
 
                 {/* Collapse button */}

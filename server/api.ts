@@ -31,6 +31,7 @@ import type {
   SafetyRecordResponse,
   SigmetHazard,
   TaxiwaySegment,
+  TfrRegion,
   TrailPoint,
   WeatherHazardMarker,
   WeatherLayersResponse,
@@ -85,7 +86,10 @@ const FR24_MOBILE_UA = 'FlightradarFree/2024090501 CFNetwork/1496.0.7 Darwin/23.
 // Short-TTL in-memory caches to protect upstream public endpoints
 const flightsCache = new Map<string, {ts: number; data: FlightsResponse}>();
 const weatherCache = new Map<string, {ts: number; data: AirportWeather[]}>();
-let hazardsCache: {ts: number; sigmets: SigmetHazard[]; rainviewer: RainViewerMeta | null} | null = null;
+let hazardsCache: {ts: number; sigmets: SigmetHazard[]; tfrs: TfrRegion[]; rainviewer: RainViewerMeta | null} | null = null;
+let tfrsCache: {ts: number; items: TfrRegion[]} | null = null;
+let volcanoesCache: {ts: number; items: WeatherHazardMarker[]} | null = null;
+const usgsVolcanoMetaCache = new Map<string, {lat: number; lon: number; elevationM?: number; region?: string; observatory?: string; name?: string}>();
 let acarsCache: {ts: number; messages: AcarsMessage[]; sourceStatus: string} | null = null;
 let disruptionsCache: {ts: number; items: AirportDisruption[]; sources: string[]} | null = null;
 const taxiwayCache = new Map<string, {ts: number; segments: TaxiwaySegment[]}>();
@@ -1948,15 +1952,27 @@ export function createApiRouter(): express.Router {
     const lonSpanNm = Math.abs(lomax - lomin) * 60 * Math.cos((centerLat * Math.PI) / 180);
     const radiusNm = Math.min(250, Math.max(40, Math.hypot(latSpanNm, lonSpanNm) / 2));
 
+    const emptyProvider = (provider: string, note = 'Slow/Skipped') => ({
+      flights: [] as LiveFlight[],
+      status: {provider, ok: false, count: 0, latencyMs: 3400, note} as ProviderStatus,
+    });
+
+    const raceSoft = <T,>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+      Promise.race([
+        p,
+        new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+      ]);
+
+    const softMs = isGlobal ? 3800 : 3400;
     const [fr24Res, adsbRes, adsbMilRes, adsbLaddRes, adsbFiRes, openSkyRes, airNavRes, variFlightRes] = await Promise.all([
-      fetchFr24Web(lamin, lomin, lamax, lomax),
-      fetchAdsbLol(centerLat, centerLon, radiusNm, isGlobal),
-      fetchAdsbMil(lamin, lomin, lamax, lomax),
-      fetchAdsbLadd(lamin, lomin, lamax, lomax),
-      fetchAdsbFi(centerLat, centerLon, radiusNm, isGlobal),
-      fetchOpenSky(lamin, lomin, lamax, lomax),
-      fetchAirNavWeb(lamin, lomin, lamax, lomax),
-      fetchVariFlightWeb(lamin, lomin, lamax, lomax),
+      raceSoft(fetchFr24Web(lamin, lomin, lamax, lomax), 4400, emptyProvider('fr24-web', 'Timeout')),
+      raceSoft(fetchAdsbLol(centerLat, centerLon, radiusNm, isGlobal), softMs, emptyProvider('adsb.lol')),
+      raceSoft(fetchAdsbMil(lamin, lomin, lamax, lomax), softMs, emptyProvider('adsb.lol-mil')),
+      raceSoft(fetchAdsbLadd(lamin, lomin, lamax, lomax), softMs, emptyProvider('adsb.lol-ladd')),
+      raceSoft(fetchAdsbFi(centerLat, centerLon, radiusNm, isGlobal), softMs, emptyProvider('adsb.fi')),
+      raceSoft(fetchOpenSky(lamin, lomin, lamax, lomax), softMs, emptyProvider('opensky')),
+      raceSoft(fetchAirNavWeb(lamin, lomin, lamax, lomax), 1400, emptyProvider('airnav-web')),
+      raceSoft(fetchVariFlightWeb(lamin, lomin, lamax, lomax), 1400, emptyProvider('variflight-web')),
     ]);
 
     const mergedMap = new Map<string, LiveFlight>();
@@ -2977,21 +2993,101 @@ export function createApiRouter(): express.Router {
   let serverOverpassCursor = 0;
   const serverMirrorCooldowns = new Map<string, number>();
 
-  // 2d-batch. Return cached or pack layouts for multiple airports at once
-  router.get('/surface/batch', (req, res) => {
+  const buildQuickSurfaceForIcao = (code: string, latHint?: number, lonHint?: number): AirfieldSurfaceData | null => {
+    const clean = code.trim().toUpperCase();
+    const cached = surfaceCache.get(clean);
+    if (cached) return cached.data;
+
+    const catalog = AIRPORT_CATALOG.find((a) => a.icao === clean || a.iata === clean);
+    const dirMatch = globalAirportsCache?.airports.find(
+      (a) => a.icao.toUpperCase() === clean || (Boolean(a.iata) && a.iata.toUpperCase() === clean),
+    );
+    const lat = Number.isFinite(latHint) && latHint !== 0 ? latHint! : (catalog?.lat ?? dirMatch?.lat ?? 0);
+    const lon = Number.isFinite(lonHint) && lonHint !== 0 ? lonHint! : (catalog?.lon ?? dirMatch?.lon ?? 0);
+    if (lat === 0 && lon === 0) return null;
+
+    const icao = catalog?.icao ?? dirMatch?.icao ?? clean;
+    const iata = catalog?.iata ?? dirMatch?.iata ?? '';
+    const aipRunways = globalRunwaysCache?.byAirport.get(icao) ?? [];
+
+    let runways = mergeAndAlignRunways(
+      [],
+      aipRunways.map((r) => ({
+        ref: r.leIdent && r.heIdent ? `${r.leIdent}/${r.heIdent}` : r.leIdent || r.heIdent || undefined,
+        leLat: r.leLat,
+        leLon: r.leLon,
+        heLat: r.heLat,
+        heLon: r.heLon,
+        widthM: r.widthM,
+      })),
+    );
+    if (runways.length === 0) {
+      const curated = buildCuratedSeedSurface(icao);
+      if (curated.length > 0) {
+        runways = curated;
+      } else if (catalog && catalog.runways.length > 0) {
+        for (const r of catalog.runways) {
+          const rad = (r.headingDeg * Math.PI) / 180;
+          const halfLenDeg = (r.lengthFt / 6076 / 60) * 0.5;
+          const cosLat = Math.max(0.25, Math.cos((catalog.lat * Math.PI) / 180));
+          const dLat = Math.cos(rad) * halfLenDeg;
+          const dLon = (Math.sin(rad) * halfLenDeg) / cosLat;
+          runways.push({
+            id: `cat-rwy-${r.ident}`,
+            kind: 'runway',
+            ref: r.ident,
+            widthM: 45,
+            coords: [
+              [catalog.lat - dLat, catalog.lon - dLon],
+              [catalog.lat + dLat, catalog.lon + dLon],
+            ],
+          });
+        }
+      }
+    }
+    runways = applyDisplacedThresholds(icao, runways);
+    if (runways.length === 0) return null;
+
+    const surf: AirfieldSurfaceData = {
+      icao,
+      iata,
+      lat,
+      lon,
+      aprons: [],
+      runways,
+      taxiways: [],
+      gates: [],
+      source: 'catalog',
+    };
+    return surf;
+  };
+
+  // 2d-batch. Return cached, packed, or AIP/curated runway layouts immediately for multiple airports at once
+  router.get('/surface/batch', async (req, res) => {
     const rawList = String(req.query.icaos ?? '')
       .split(',')
       .map((s) => s.trim().toUpperCase())
       .filter(Boolean)
-      .slice(0, 40);
+      .slice(0, 48);
+    if (!globalRunwaysCache) {
+      await Promise.race([
+        getGlobalRunwaysByAirport().catch(() => new Map()),
+        new Promise((resolve) => setTimeout(resolve, 650)),
+      ]);
+    }
     const items: Record<string, AirfieldSurfaceData> = {};
     for (const code of rawList) {
       const hit = surfaceCache.get(code);
-      if (hit && hit.data.source === 'osm-overpass') {
+      if (hit && hit.data.runways.length > 0) {
         items[code] = hit.data;
+        continue;
+      }
+      const quick = buildQuickSurfaceForIcao(code);
+      if (quick) {
+        items[code] = quick;
       }
     }
-    res.json({items});
+    res.json({surfaces: items, items});
   });
 
   // 2d. Detailed Vectorized Airfield Surface (OSM Terminals, Aprons, Stands & Taxiways + Collinear Runway Alignment)
@@ -3396,14 +3492,291 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  // 5. Live Weather Hazards (NOAA SIGMETs + G-AIRMET Turbulence/Icing/Advisories + RainViewer)
+  const parseDmsCoordToken = (raw: unknown): number | null => {
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+    const s = String(raw ?? '').trim().toUpperCase();
+    if (!s) return null;
+    const mDec = s.match(/^([+-]?\d+(?:\.\d+)?)\s*([NSEW])?$/);
+    if (mDec) {
+      const val = Number(mDec[1]);
+      if (!Number.isFinite(val)) return null;
+      const dir = mDec[2];
+      return dir === 'S' || dir === 'W' ? -Math.abs(val) : Math.abs(val) * (val < 0 ? -1 : 1);
+    }
+    const mDms = s.match(/^(\d{1,3})[-°\s]+(\d{1,2})[-'\s]+(\d{1,2}(?:\.\d+)?)"?\s*([NSEW])$/);
+    if (mDms) {
+      const deg = Number(mDms[1]) + Number(mDms[2]) / 60 + Number(mDms[3]) / 3600;
+      return mDms[4] === 'S' || mDms[4] === 'W' ? -deg : deg;
+    }
+    const num = Number.parseFloat(s);
+    return Number.isFinite(num) ? num : null;
+  };
+
+  const fetchLiveFaaTfrs = async (): Promise<TfrRegion[]> => {
+    if (tfrsCache && Date.now() - tfrsCache.ts < 90_000) {
+      return tfrsCache.items;
+    }
+    try {
+      const listRes = await fetch('https://tfr.faa.gov/tfrapi/exportTfrList', {
+        headers: {'User-Agent': API_USER_AGENT, Accept: 'application/json'},
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!listRes.ok) return tfrsCache?.items ?? [];
+      const rows = (await listRes.json()) as Array<{
+        notam_id?: string;
+        facility?: string;
+        state?: string;
+        type?: string;
+        description?: string;
+        creation_date?: string;
+      }>;
+      if (!Array.isArray(rows) || rows.length === 0) return tfrsCache?.items ?? [];
+
+      const prioScore = (t: string) =>
+        /VIP|SECURITY|DEFENSE|NATIONAL/i.test(t) ? 3 : /SPACE|HAZARD|FIRE/i.test(t) ? 2 : 1;
+      const topRows = [...rows]
+        .filter((r) => Boolean(r.notam_id))
+        .sort((a, b) => prioScore(String(b.type ?? '')) - prioScore(String(a.type ?? '')))
+        .slice(0, 24);
+
+      const details = await Promise.allSettled(
+        topRows.map(async (row): Promise<TfrRegion | null> => {
+          const notamId = String(row.notam_id ?? '').trim();
+          const detailName = `detail_${notamId.replace(/[^\w]+/g, '_')}.xml`;
+          const xmlRes = await fetch(`https://tfr.faa.gov/download/${detailName}`, {
+            headers: {'User-Agent': API_USER_AGENT, Accept: 'application/xml, text/xml'},
+            signal: AbortSignal.timeout(3500),
+          }).catch(() => null);
+          if (!xmlRes || !xmlRes.ok) return null;
+          const xml = await xmlRes.text();
+
+          const extractTag = (tag: string): string => {
+            const m = xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
+            return m ? m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+          };
+
+          const coords: Array<[number, number]> = [];
+          const ptRegex = /<geoLat[^>]*>([^<]+)<\/geoLat>\s*<geoLong[^>]*>([^<]+)<\/geoLong>/gi;
+          let pm: RegExpExecArray | null;
+          while ((pm = ptRegex.exec(xml)) !== null) {
+            const la = parseDmsCoordToken(pm[1]);
+            const lo = parseDmsCoordToken(pm[2]);
+            if (la !== null && lo !== null && Math.abs(la) <= 90 && Math.abs(lo) <= 180) {
+              coords.push([la, lo]);
+            }
+          }
+
+          if (coords.length < 3) {
+            const cLat = parseDmsCoordToken(extractTag('geoLatCenter') || extractTag('geoLat'));
+            const cLon = parseDmsCoordToken(extractTag('geoLongCenter') || extractTag('geoLong'));
+            const radNmRaw = Number.parseFloat(extractTag('valRadiusArc') || '5');
+            const radNm = Number.isFinite(radNmRaw) && radNmRaw > 0 ? Math.min(80, radNmRaw) : 5;
+            if (cLat !== null && cLon !== null) {
+              const dLat = radNm / 60;
+              const dLon = dLat / Math.max(0.25, Math.cos((cLat * Math.PI) / 180));
+              coords.length = 0;
+              for (let k = 0; k < 24; k++) {
+                const a = (k / 24) * Math.PI * 2;
+                coords.push([cLat + Math.sin(a) * dLat, cLon + Math.cos(a) * dLon]);
+              }
+            }
+          }
+          if (coords.length < 3) return null;
+
+          let sumLat = 0;
+          let sumLon = 0;
+          for (const [la, lo] of coords) {
+            sumLat += la;
+            sumLon += lo;
+          }
+          const centerLat = sumLat / coords.length;
+          const centerLon = sumLon / coords.length;
+
+          const lowerRaw = Number.parseInt(extractTag('valDistVerLower'), 10);
+          const upperRaw = Number.parseInt(extractTag('valDistVerUpper'), 10);
+          const uomUpper = extractTag('uomDistVerUpper').toUpperCase();
+          const ceilingFt = Number.isFinite(upperRaw)
+            ? uomUpper === 'FL'
+              ? upperRaw * 100
+              : upperRaw
+            : null;
+          const floorFt = Number.isFinite(lowerRaw) ? lowerRaw : 0;
+          const city = extractTag('txtNameCity');
+          const eff = extractTag('dateEffective') || String(row.creation_date ?? '');
+          const exp = extractTag('dateExpire');
+          const descr =
+            extractTag('txtDescrTraditional') ||
+            extractTag('txtDescrPurpose') ||
+            String(row.description ?? '').trim();
+
+          return {
+            id: `tfr-${notamId}`,
+            notamId,
+            type: String(row.type ?? 'TFR').toUpperCase(),
+            facility: String(row.facility ?? ''),
+            state: String(row.state ?? ''),
+            city: city || undefined,
+            title: `TFR ${notamId} · ${String(row.type ?? 'RESTRICTED')}${city ? ` (${city}${row.state ? `, ${row.state}` : ''})` : row.state ? ` (${row.state})` : ''}`,
+            description: descr.slice(0, 700) || String(row.description ?? 'FAA Temporary Flight Restriction'),
+            effectiveAt: eff,
+            expiresAt: exp,
+            floorFt,
+            ceilingFt,
+            centerLat,
+            centerLon,
+            coords,
+            source: 'FAA TFR Live',
+          };
+        }),
+      );
+
+      const items = details
+        .filter((d): d is PromiseFulfilledResult<TfrRegion | null> => d.status === 'fulfilled' && Boolean(d.value))
+        .map((d) => d.value!);
+      if (items.length > 0) {
+        tfrsCache = {ts: Date.now(), items};
+      }
+      return items.length > 0 ? items : (tfrsCache?.items ?? []);
+    } catch {
+      return tfrsCache?.items ?? [];
+    }
+  };
+
+  const fetchLiveVolcanoes = async (): Promise<WeatherHazardMarker[]> => {
+    if (volcanoesCache && Date.now() - volcanoesCache.ts < 180_000) {
+      return volcanoesCache.items;
+    }
+    const items: WeatherHazardMarker[] = [];
+
+    const [usgsRes, gvpRes] = await Promise.allSettled([
+      fetch('https://volcanoes.usgs.gov/hans-public/api/volcano/getElevatedVolcanoes', {
+        headers: {'User-Agent': API_USER_AGENT, Accept: 'application/json'},
+        signal: AbortSignal.timeout(4500),
+      }).then((r) => (r.ok ? r.json() : [])),
+      fetch('https://volcano.si.edu/news/WeeklyVolcanoRSS.xml', {
+        headers: {'User-Agent': API_USER_AGENT, Accept: 'application/xml, text/xml'},
+        signal: AbortSignal.timeout(4500),
+      }).then((r) => (r.ok ? r.text() : '')),
+    ]);
+
+    if (usgsRes.status === 'fulfilled' && Array.isArray(usgsRes.value)) {
+      const elevated = usgsRes.value as Array<Record<string, unknown>>;
+      await Promise.allSettled(
+        elevated.slice(0, 18).map(async (v) => {
+          const vnum = String(v.vnum ?? '').trim();
+          if (!vnum) return;
+          let meta = usgsVolcanoMetaCache.get(vnum);
+          if (!meta) {
+            const mRes = await fetch(`https://volcanoes.usgs.gov/hans-public/api/volcano/getVolcano/${encodeURIComponent(vnum)}`, {
+              headers: {'User-Agent': API_USER_AGENT, Accept: 'application/json'},
+              signal: AbortSignal.timeout(3200),
+            }).catch(() => null);
+            const mj = mRes && mRes.ok ? ((await mRes.json()) as Record<string, unknown>) : null;
+            const lat = Number(mj?.latitude);
+            const lon = Number(mj?.longitude);
+            if (Number.isFinite(lat) && Number.isFinite(lon)) {
+              meta = {
+                lat,
+                lon,
+                elevationM: Number.isFinite(Number(mj?.elevation_meters)) ? Number(mj?.elevation_meters) : undefined,
+                region: mj?.region ? String(mj.region) : undefined,
+                observatory: mj?.obs_fullname ? String(mj.obs_fullname) : v.obs_fullname ? String(v.obs_fullname) : undefined,
+                name: mj?.volcano_name ? String(mj.volcano_name) : String(v.volcano_name ?? vnum),
+              };
+              usgsVolcanoMetaCache.set(vnum, meta);
+            }
+          }
+          if (!meta) return;
+          const colorCode = String(v.color_code ?? 'YELLOW').toUpperCase();
+          const alertLevel = String(v.alert_level ?? 'ADVISORY').toUpperCase();
+          items.push({
+            id: `usgs-${vnum}`,
+            kind: 'volcanic',
+            lat: meta.lat,
+            lon: meta.lon,
+            title: `${meta.name || v.volcano_name || vnum} (${colorCode})`,
+            detail: `${alertLevel} · Aviation Color Code ${colorCode}${meta.region ? ` · ${meta.region}` : ''}`,
+            altFt: meta.elevationM ? Math.round(meta.elevationM * 3.28084) : undefined,
+            severity: colorCode === 'RED' ? 'EXT' : colorCode === 'ORANGE' ? 'SEV' : 'MOD',
+            region: meta.region,
+            observatory: meta.observatory || String(v.obs_fullname ?? 'USGS Volcano Observatory'),
+            alertLevel,
+            colorCode,
+            elevationM: meta.elevationM,
+            validFrom: v.sent_utc ? String(v.sent_utc) : undefined,
+            link: v.notice_url ? String(v.notice_url) : undefined,
+            source: 'USGS HANS',
+          });
+        }),
+      );
+    }
+
+    if (gvpRes.status === 'fulfilled' && typeof gvpRes.value === 'string' && gvpRes.value.includes('<item>')) {
+      const xml = gvpRes.value;
+      const itemMatches = xml.matchAll(/<item>([\s\S]*?)<\/item>/gi);
+      let idx = 0;
+      for (const m of itemMatches) {
+        if (idx >= 24) break;
+        const block = m[1];
+        const ptMatch = block.match(/<georss:point>([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)<\/georss:point>/i);
+        if (!ptMatch) continue;
+        const lat = Number(ptMatch[1]);
+        const lon = Number(ptMatch[2]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        if (items.some((ex) => Math.hypot(ex.lat - lat, ex.lon - lon) < 0.25)) continue;
+        const tagText = (tag: string) => {
+          const tm = block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
+          return tm
+            ? tm[1]
+                .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&amp;/g, '&')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+            : '';
+        };
+        const rawTitle = tagText('title');
+        const desc = tagText('description');
+        const link = tagText('link');
+        const pubDate = tagText('pubDate');
+        const cleanTitle = rawTitle.replace(/\s*-\s*Report for.*$/i, '').trim() || `Volcano ${idx + 1}`;
+        items.push({
+          id: `gvp-${idx++}`,
+          kind: 'volcanic',
+          lat,
+          lon,
+          title: cleanTitle,
+          detail: desc.slice(0, 420) || 'Smithsonian / USGS Weekly Volcanic Activity Report',
+          severity: /erupt|ash|plume|explosion/i.test(desc) ? 'SEV' : 'MOD',
+          validFrom: pubDate || undefined,
+          link: link || undefined,
+          observatory: 'Smithsonian GVP / USGS',
+          source: 'Smithsonian GVP',
+        });
+      }
+    }
+
+    if (items.length > 0) {
+      volcanoesCache = {ts: Date.now(), items};
+    }
+    return items.length > 0 ? items : (volcanoesCache?.items ?? []);
+  };
+
+  // 5. Live Weather Hazards (NOAA SIGMETs + G-AIRMET + Live FAA TFRs + RainViewer)
   router.get('/weather/hazards', async (_req, res) => {
     if (hazardsCache && Date.now() - hazardsCache.ts < 60000) {
-      res.json({sigmets: hazardsCache.sigmets, rainviewer: hazardsCache.rainviewer, cached: true});
+      res.json({
+        sigmets: hazardsCache.sigmets,
+        tfrs: hazardsCache.tfrs,
+        rainviewer: hazardsCache.rainviewer,
+        cached: true,
+      });
       return;
     }
 
-    const [airSigRes, iSigRes, gAirRes, rvRes] = await Promise.all([
+    const [airSigRes, iSigRes, gAirRes, rvRes, tfrs] = await Promise.all([
       fetch('https://aviationweather.gov/api/data/airsigmet?format=json', {
         headers: {'User-Agent': API_USER_AGENT},
         signal: AbortSignal.timeout(4500),
@@ -3420,12 +3793,14 @@ export function createApiRouter(): express.Router {
         headers: {'User-Agent': API_USER_AGENT},
         signal: AbortSignal.timeout(4000),
       }).catch(() => null),
+      fetchLiveFaaTfrs().catch(() => [] as TfrRegion[]),
     ]);
 
     const classifyHazard = (haz: string, raw: string): HazardCategory => {
       const text = `${haz} ${raw}`.toUpperCase();
       if (/TURB|LLWS|MTW|CAT/.test(text)) return 'turbulence';
       if (/ICE|ICG|FZLVL|FZL|MIX|CLR/.test(text)) return 'icing';
+      if (/VA\b|VOLCAN|ASH/.test(text)) return 'volcanic';
       return 'advisory';
     };
 
@@ -3476,8 +3851,8 @@ export function createApiRouter(): express.Router {
       }
     }
 
-    hazardsCache = {ts: Date.now(), sigmets, rainviewer};
-    res.json({sigmets, rainviewer, cached: false});
+    hazardsCache = {ts: Date.now(), sigmets, tfrs, rainviewer};
+    res.json({sigmets, tfrs, rainviewer, cached: false});
   });
 
   // 6. Live Disruptions (FAA NAS Status XML + NOAA METAR Weather Impacts)
@@ -3944,7 +4319,7 @@ export function createApiRouter(): express.Router {
 
     const clampedBbox = `${Math.max(-85, sLat).toFixed(2)},${Math.max(-180, wLon).toFixed(2)},${Math.min(85, nLat).toFixed(2)},${Math.min(180, eLon).toFixed(2)}`;
 
-    const [openMeteoRes, pirepRes, isigmetRes, airsigmetRes, metarRes] = await Promise.all([
+    const [openMeteoRes, pirepRes, isigmetRes, airsigmetRes, metarRes, liveVolcanoes] = await Promise.all([
       fetch(
         `https://api.open-meteo.com/v1/forecast?latitude=${sampleLats.join(',')}&longitude=${sampleLons.join(',')}&current=wind_speed_10m,wind_direction_10m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation,visibility,weather_code&hourly=wind_speed_250hPa,wind_direction_250hPa&wind_speed_unit=kn&forecast_days=1`,
         {headers: {'User-Agent': API_USER_AGENT}, signal: AbortSignal.timeout(5200)},
@@ -3965,6 +4340,7 @@ export function createApiRouter(): express.Router {
         headers: {'User-Agent': API_USER_AGENT},
         signal: AbortSignal.timeout(4800),
       }).catch(() => null),
+      fetchLiveVolcanoes().catch(() => [] as WeatherHazardMarker[]),
     ]);
 
     const [omJson, pirepJson, isigmetJson, airsigmetJson, metarJson] = await Promise.all([
@@ -3974,6 +4350,10 @@ export function createApiRouter(): express.Router {
       safeJson<Array<Record<string, unknown>>>(airsigmetRes),
       safeJson<Array<Record<string, unknown>>>(metarRes),
     ]);
+
+    for (const lv of liveVolcanoes) {
+      volcanic.push(lv);
+    }
 
     // 1) Parse Open-Meteo Wind & Gridded Surface/250hPa Weather
     const omList = Array.isArray(omJson) ? omJson : omJson ? [omJson] : [];
@@ -4654,6 +5034,34 @@ export function createApiRouter(): express.Router {
       res.status(502).json({error: msg});
     }
   });
+
+  // Non-blocking startup warm-up so global airports, runways, flights, TFRs & volcanoes are hot when user lands
+  void (async () => {
+    try {
+      await Promise.allSettled([
+        getGlobalAirports(),
+        getGlobalRunwaysByAirport(),
+        fetchLiveVolcanoes(),
+        fetchLiveFaaTfrs(),
+        fetchFr24Web(-60, -179, 72, 179).then((r) => {
+          if (r.flights.length > 0) {
+            for (const f of r.flights) recordFlightBreadcrumb(f);
+            flightsCache.set('-80.0,-180.0,80.0,180.0,0', {
+              ts: Date.now(),
+              data: {
+                flights: r.flights,
+                providers: [r.status],
+                fetchedAt: Date.now(),
+                bounds: {lamin: -80, lomin: -180, lamax: 80, lomax: 180},
+              },
+            });
+          }
+        }),
+      ]);
+    } catch {
+      // non-fatal background warmup
+    }
+  })();
 
   return router;
 }

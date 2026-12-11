@@ -91,7 +91,7 @@ export async function loadNavCache<T>(key: string, maxAgeMs: number): Promise<T 
 export async function saveFlightSnapshot(key: string, flights: LiveFlight[], fetchedAt: number) {
   try {
     const db = await getDb();
-    await db.put('snapshots', {key, flights: flights.slice(0, 400), fetchedAt});
+    await db.put('snapshots', {key, flights: flights.slice(0, 2500), fetchedAt});
   } catch {
     // ignore storage quota failures
   }
