@@ -908,8 +908,8 @@ function distPointToSeg2D(px: number, py: number, x0: number, y0: number, x1: nu
 const FOV_DEG = 46;
 const FOV_HALF_RAD = THREE.MathUtils.degToRad(FOV_DEG * 0.5);
 const GROUND_PLANE = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-const GLOBE_ENTER_ZOOM = 5.25;
-const MIN_ZOOM_FLAT = 2.0;
+const GLOBE_ENTER_ZOOM = 5.65;
+const MIN_ZOOM_FLAT = 1.65;
 const MIN_ZOOM_GLOBE = 1.65;
 const EARTH_SPHERE = new THREE.Sphere(new THREE.Vector3(0, 0, 0), EARTH_RADIUS_M);
 
@@ -1872,24 +1872,26 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       const mPerPx = MERCATOR_WORLD_M / (256 * Math.pow(2, cam.zoom));
       const halfSpanY = 0.5 * h * mPerPx;
       const camDist = halfSpanY / Math.tan(FOV_HALF_RAD);
-      const isGlobe = cam.pitchDeg > 10 && cam.zoom < GLOBE_ENTER_ZOOM;
+      const isGlobe = cam.zoom < GLOBE_ENTER_ZOOM;
 
       if (isGlobe) {
-        const globeSurfDist = Math.min(
-          20_500_000,
-          camDist * Math.pow(0.84, Math.max(0, 4.4 - cam.zoom)),
-        );
-        const pitchWeight = THREE.MathUtils.smoothstep(cam.pitchDeg, 10, 20);
-        const centerBlend = (1 - THREE.MathUtils.smoothstep(cam.zoom, 2.5, GLOBE_ENTER_ZOOM)) * pitchWeight;
-        const effPitchRad = THREE.MathUtils.degToRad(cam.pitchDeg * (1 - 0.72 * centerBlend));
-        const bearRad = THREE.MathUtils.degToRad(cam.bearingDeg);
-
         const latR = THREE.MathUtils.degToRad(centerLat);
         const lonR = THREE.MathUtils.degToRad(centerLon);
         const cosLat = Math.cos(latR);
         const sinLat = Math.sin(latR);
         const cosLon = Math.cos(lonR);
         const sinLon = Math.sin(lonR);
+        const cosCenterLat = Math.max(0.24, cosLat);
+        const maxGlobeDist = 21_500_000;
+        const globeSurfDist = maxGlobeDist * Math.tanh((camDist * cosCenterLat) / maxGlobeDist);
+
+        const pitchWeight = THREE.MathUtils.smoothstep(cam.pitchDeg, 6, 20);
+        const zoomCenterOut = THREE.MathUtils.smoothstep(GLOBE_ENTER_ZOOM - cam.zoom, 0.2, 3.4);
+        const centerBlend = zoomCenterOut * (0.35 + 0.65 * pitchWeight);
+        const effPitchRad = THREE.MathUtils.degToRad(
+          cam.pitchDeg * (1 - 0.68 * zoomCenterOut * pitchWeight),
+        );
+        const bearRad = THREE.MathUtils.degToRad(cam.bearingDeg);
 
         _globeUp.set(cosLat * sinLon, sinLat, cosLat * cosLon).normalize();
         _globeEast.set(cosLon, 0, -sinLon).normalize();
@@ -1911,7 +1913,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         _globeLookPos.copy(_globeTarget).multiplyScalar(1 - 0.88 * centerBlend);
 
         camera.aspect = w / Math.max(1, h);
-        camera.near = Math.max(4000, globeSurfDist * 0.02);
+        camera.near = Math.max(3500, globeSurfDist * 0.02);
         camera.far = Math.max(85_000_000, globeSurfDist * 14);
         camera.updateProjectionMatrix();
 
@@ -2041,8 +2043,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
         if (prevPinchDist > 10) {
           const zoomDelta = Math.log2(dist / prevPinchDist);
-          const minZ = cam.pitchDeg > 10 ? MIN_ZOOM_GLOBE : MIN_ZOOM_FLAT;
-          cam.targetZoom = THREE.MathUtils.clamp(cam.targetZoom + zoomDelta, minZ, 19.2);
+          cam.targetZoom = THREE.MathUtils.clamp(cam.targetZoom + zoomDelta, MIN_ZOOM_GLOBE, 19.2);
         }
         let dAng = angle - prevPinchAngle;
         if (dAng > Math.PI) dAng -= Math.PI * 2;
@@ -2229,7 +2230,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         const cam = camStateRef.current;
         const originMx = cam.mx;
         const originMy = cam.my;
-        const isGlobeHover = cam.pitchDeg > 10 && cam.zoom < GLOBE_ENTER_ZOOM;
+        const isGlobeHover = cam.zoom < GLOBE_ENTER_ZOOM;
         const w = rect.width || 800;
         const h = rect.height || 540;
         if (selectedTrailSegsRef.current.length > 0 && selectedFlightRef.current) {
@@ -2313,7 +2314,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           });
         } else if (onSelectRegionRef.current) {
           const camNow = camStateRef.current;
-          const isGlobeClick = camNow.pitchDeg > 10 && camNow.zoom < GLOBE_ENTER_ZOOM;
+          const isGlobeClick = camNow.zoom < GLOBE_ENTER_ZOOM;
           let clickLat: number | null = null;
           let clickLon: number | null = null;
 
@@ -2595,8 +2596,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       const zoomStep = THREE.MathUtils.clamp(-normDeltaY * gain, -0.82, 0.82);
       if (Math.abs(zoomStep) < 1e-4) return;
 
-      const minZ = cam.pitchDeg > 10 ? MIN_ZOOM_GLOBE : MIN_ZOOM_FLAT;
-      const nextZ = THREE.MathUtils.clamp(cam.targetZoom + zoomStep, minZ, 19.2);
+      const nextZ = THREE.MathUtils.clamp(cam.targetZoom + zoomStep, MIN_ZOOM_GLOBE, 19.2);
 
       if (followSelectedRef.current) {
         cam.targetZoom = nextZ;
@@ -2722,23 +2722,23 @@ export const RadarMap: React.FC<RadarMapProps> = ({
     let prevIsGlobe = false;
 
     const getVisibleBoundsApprox = (cam: typeof camStateRef.current, w: number, h: number): GeoBounds => {
-      if (cam.pitchDeg > 10 && cam.zoom < GLOBE_ENTER_ZOOM) {
-        if (cam.zoom <= 3.7) {
+      if (cam.zoom < GLOBE_ENTER_ZOOM) {
+        if (cam.zoom <= 4.5) {
           return {south: -85, north: 85, west: -180, east: 180};
         }
         const cLat = myToLat(cam.my);
         const cLon = mxToLon(cam.mx);
         return {
-          south: Math.max(-85, cLat - 68),
-          north: Math.min(85, cLat + 68),
-          west: cLon - 115,
-          east: cLon + 115,
+          south: Math.max(-85, cLat - 72),
+          north: Math.min(85, cLat + 72),
+          west: cLon - 125,
+          east: cLon + 125,
         };
       }
       const spanMerc = Math.pow(2, -cam.zoom);
       const halfY = (spanMerc * (h / 256) * 0.55) * (cam.pitchDeg > 18 ? 1.5 : 1.1);
       const halfX = (spanMerc * (w / 256) * 0.55) * (cam.pitchDeg > 18 ? 1.5 : 1.1);
-      if (halfX * 2 >= 0.94) {
+      if (halfX * 2 >= 0.85) {
         return {
           south: Math.max(-84, myToLat(Math.min(0.98, cam.my + halfY))),
           north: Math.min(84, myToLat(Math.max(0.02, cam.my - halfY))),
@@ -2754,10 +2754,17 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       };
     };
 
-    const rebuildHazards = (originMx: number, originMy: number, is3D: boolean, camZoom: number) => {
+    const rebuildHazards = (
+      originMx: number,
+      originMy: number,
+      is3D: boolean,
+      camZoom: number,
+      isGlobe: boolean,
+    ) => {
       clearGroup(hazardsRoot);
       const s = settingsRef.current;
       const wraps = originMx > 0.62 ? [-1, 0, 1, 2] : originMx < 0.38 ? [-2, -1, 0, 1] : [-1, 0, 1];
+      const activeWraps = !isGlobe && camZoom < 8.5 ? wraps : [0];
       const unwrapRingX = (coords: Array<[number, number]>): Array<[number, number]> => {
         if (coords.length === 0) return [];
         const baseShiftM =
@@ -2775,14 +2782,133 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           return [x, z];
         });
       };
-      // Restrain 3D hazard ceilings so towering boxes never tint or slice across horizon sky & clouds
+      const pushGlobeRing = (verts: number[], coords: Array<[number, number]>, altM: number) => {
+        for (let i = 0; i < coords.length; i++) {
+          const [lat0, lon0] = coords[i];
+          const [lat1, lon1] = coords[(i + 1) % coords.length];
+          let dLon = lon1 - lon0;
+          if (dLon > 180) dLon -= 360;
+          else if (dLon < -180) dLon += 360;
+          const dLat = lat1 - lat0;
+          const steps = Math.max(1, Math.min(16, Math.ceil(Math.max(Math.abs(dLat), Math.abs(dLon)) / 4)));
+          for (let k = 0; k < steps; k++) {
+            const t0 = k / steps;
+            const t1 = (k + 1) / steps;
+            latLonAltToGlobeVec3(lat0 + dLat * t0, lon0 + dLon * t0, altM, _globePt);
+            latLonAltToGlobeVec3(lat0 + dLat * t1, lon0 + dLon * t1, altM, _globePt2);
+            verts.push(_globePt.x, _globePt.y, _globePt.z, _globePt2.x, _globePt2.y, _globePt2.z);
+          }
+        }
+      };
+      const pushGlobeCircle = (verts: number[], cLat: number, cLon: number, radM: number, altM: number, segs = 28) => {
+        const dLatDeg = radM / 111_320;
+        const dLonDeg = dLatDeg / Math.max(0.2, Math.cos(THREE.MathUtils.degToRad(cLat)));
+        for (let i = 0; i < segs; i++) {
+          const a0 = (i / segs) * Math.PI * 2;
+          const a1 = ((i + 1) / segs) * Math.PI * 2;
+          latLonAltToGlobeVec3(cLat + Math.sin(a0) * dLatDeg, cLon + Math.cos(a0) * dLonDeg, altM, _globePt);
+          latLonAltToGlobeVec3(cLat + Math.sin(a1) * dLatDeg, cLon + Math.cos(a1) * dLonDeg, altM, _globePt2);
+          verts.push(_globePt.x, _globePt.y, _globePt.z, _globePt2.x, _globePt2.y, _globePt2.z);
+        }
+      };
+      // Low-profile 3D wireframe ceilings so airspace boxes never occlude or tint the sky dome & clouds
       const capHazardY = (altFt: number, mScale: number) => {
         const raw = worldAltY(altFt, false, camZoom, mScale, 40);
-        const roofCap = (camZoom < 7 ? 5200 : 11500) * mScale;
+        const roofCap = (camZoom < 7 ? 3200 : 7500) * mScale;
         return Math.min(raw, roofCap);
       };
 
-      // SIGMETs + 3D TFR / Turbulence / Icing volumes
+      const addHazardPoly = (
+        coords: Array<[number, number]>,
+        color: string,
+        fillOpacity: number,
+        lineOpacity: number,
+        baseFt: number,
+        topFt: number,
+      ) => {
+        if (isGlobe) {
+          const verts: number[] = [];
+          pushGlobeRing(verts, coords, 10_000);
+          const lGeo = new THREE.BufferGeometry();
+          lGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+          const lMat = new THREE.LineBasicMaterial({
+            color,
+            transparent: true,
+            opacity: lineOpacity,
+            depthTest: true,
+            depthWrite: false,
+            fog: false,
+          });
+          const segs = new THREE.LineSegments(lGeo, lMat);
+          segs.renderOrder = -6;
+          segs.frustumCulled = false;
+          hazardsRoot.add(segs);
+          return;
+        }
+
+        const ptsXZ = unwrapRingX(coords);
+        if (ptsXZ.length < 3) return;
+        const shape = new THREE.Shape();
+        ptsXZ.forEach(([x, z], idx) => {
+          if (idx === 0) shape.moveTo(x, -z);
+          else shape.lineTo(x, -z);
+        });
+        shape.closePath();
+
+        // Always render ground footprint fill only at ground plane (never vertical sky-tinting walls!)
+        const flatGeo = new THREE.ShapeGeometry(shape);
+        flatGeo.rotateX(-Math.PI / 2);
+        const mat = new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: is3D ? Math.min(0.14, fillOpacity * 0.72) : fillOpacity,
+          side: THREE.DoubleSide,
+          depthTest: false,
+          depthWrite: false,
+          fog: false,
+        });
+
+        const lineVerts: number[] = [];
+        const mScale = mercatorScaleAtLat(coords[0][0]);
+        const topY = is3D ? Math.max(320 * mScale, capHazardY(topFt, mScale)) : 0.98;
+        const baseY = is3D ? Math.min(topY * 0.45, Math.max(1.0, capHazardY(baseFt, mScale))) : 0.98;
+        const pillarStep = Math.max(1, Math.floor(ptsXZ.length / 8));
+
+        for (let i = 0; i < ptsXZ.length; i++) {
+          const a = ptsXZ[i];
+          const b = ptsXZ[(i + 1) % ptsXZ.length];
+          lineVerts.push(a[0], 0.96, a[1], b[0], 0.96, b[1]);
+          if (is3D) {
+            lineVerts.push(a[0], topY, a[1], b[0], topY, b[1]);
+            if (i % pillarStep === 0) {
+              lineVerts.push(a[0], baseY, a[1], a[0], topY, a[1]);
+            }
+          }
+        }
+        const lGeo = new THREE.BufferGeometry();
+        lGeo.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3));
+        const lMat = new THREE.LineBasicMaterial({
+          color,
+          transparent: true,
+          opacity: lineOpacity,
+          depthTest: false,
+          depthWrite: false,
+          fog: false,
+        });
+
+        for (const wrap of activeWraps) {
+          const m = new THREE.Mesh(flatGeo, mat);
+          m.position.set(wrap * MERCATOR_WORLD_M, 0.88, 0);
+          m.renderOrder = -12;
+          hazardsRoot.add(m);
+          const lSeg = new THREE.LineSegments(lGeo, lMat);
+          lSeg.position.x = wrap * MERCATOR_WORLD_M;
+          lSeg.renderOrder = -3;
+          hazardsRoot.add(lSeg);
+        }
+      };
+
+      // SIGMETs + TFR / Turbulence / Icing volumes (flat ground footprint + crisp 3D wireframe perimeter)
       if (s.showSigmets) {
         for (const sig of sigmetsRef.current) {
           if (sig.coords.length < 3) continue;
@@ -2792,74 +2918,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           if (cat === 'advisory' && !s.showAdvisoryHazards) continue;
 
           const color = cat === 'turbulence' ? '#F59E0B' : cat === 'icing' ? '#0EA5E9' : '#EF4444';
-          const ptsXZ = unwrapRingX(sig.coords);
-          const shape = new THREE.Shape();
-          ptsXZ.forEach(([x, z], idx) => {
-            if (idx === 0) shape.moveTo(x, -z);
-            else shape.lineTo(x, -z);
-          });
-          shape.closePath();
-
-          const mScale = mercatorScaleAtLat(sig.coords[0][0]);
-          const baseY = is3D ? Math.min(capHazardY(sig.baseFt ?? 1000, mScale), 3500 * mScale) : 0.9;
-          const topY = is3D ? Math.max(baseY + 550 * mScale, capHazardY(sig.topFt ?? 32000, mScale)) : 1.0;
-
-          if (is3D) {
-            const extGeo = new THREE.ExtrudeGeometry(shape, {
-              depth: Math.max(550, topY - baseY),
-              bevelEnabled: false,
-            });
-            extGeo.rotateX(-Math.PI / 2);
-            const mat = new THREE.MeshBasicMaterial({
-              color,
-              transparent: true,
-              opacity: 0.08,
-              side: THREE.DoubleSide,
-              depthWrite: false,
-              fog: false,
-            });
-            const m = new THREE.Mesh(extGeo, mat);
-            m.position.y = baseY;
-            m.renderOrder = 6;
-            hazardsRoot.add(m);
-
-            const edgeGeo = new THREE.EdgesGeometry(extGeo);
-            const edgeMat = new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.72, fog: false});
-            const edges = new THREE.LineSegments(edgeGeo, edgeMat);
-            edges.position.y = baseY;
-            edges.renderOrder = 7;
-            hazardsRoot.add(edges);
-          } else {
-            const flatGeo = new THREE.ShapeGeometry(shape);
-            flatGeo.rotateX(-Math.PI / 2);
-            const mat = new THREE.MeshBasicMaterial({
-              color,
-              transparent: true,
-              opacity: 0.14,
-              side: THREE.DoubleSide,
-              depthWrite: false,
-              fog: false,
-            });
-            const lineVerts: number[] = [];
-            for (let i = 0; i < ptsXZ.length; i++) {
-              const a = ptsXZ[i];
-              const b = ptsXZ[(i + 1) % ptsXZ.length];
-              lineVerts.push(a[0], 0.95, a[1], b[0], 0.95, b[1]);
-            }
-            const lGeo = new THREE.BufferGeometry();
-            lGeo.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3));
-            const lMat = new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.85, fog: false});
-            const activeWraps = camZoom < 4.5 ? wraps : [0];
-            for (const wrap of activeWraps) {
-              const m = new THREE.Mesh(flatGeo, mat);
-              m.position.set(wrap * MERCATOR_WORLD_M, 0.85, 0);
-              m.renderOrder = 7;
-              hazardsRoot.add(m);
-              const lSeg = new THREE.LineSegments(lGeo, lMat);
-              lSeg.position.x = wrap * MERCATOR_WORLD_M;
-              hazardsRoot.add(lSeg);
-            }
-          }
+          addHazardPoly(sig.coords, color, 0.14, 0.78, sig.baseFt ?? 1000, sig.topFt ?? 32000);
         }
       }
 
@@ -2873,76 +2932,25 @@ export const RadarMap: React.FC<RadarMapProps> = ({
               ? '#F97316'
               : '#F59E0B';
           if (tfr.coords && tfr.coords.length >= 3) {
-            const ptsXZ = unwrapRingX(tfr.coords);
-            const shape = new THREE.Shape();
-            ptsXZ.forEach(([x, z], idx) => {
-              if (idx === 0) shape.moveTo(x, -z);
-              else shape.lineTo(x, -z);
-            });
-            shape.closePath();
-
-            const mScale = mercatorScaleAtLat(tfr.centerLat);
-            const baseY = is3D ? Math.min(capHazardY(tfr.floorFt ?? 0, mScale), 2600 * mScale) : 0.95;
-            const topY = is3D
-              ? Math.max(baseY + 550 * mScale, capHazardY(Math.max(3000, tfr.ceilingFt ?? 18000), mScale))
-              : 1.05;
-
-            if (is3D) {
-              const extGeo = new THREE.ExtrudeGeometry(shape, {
-                depth: Math.max(550, topY - baseY),
-                bevelEnabled: false,
-              });
-              extGeo.rotateX(-Math.PI / 2);
-              const mat = new THREE.MeshBasicMaterial({
-                color,
-                transparent: true,
-                opacity: 0.11,
-                side: THREE.DoubleSide,
-                depthWrite: false,
-                fog: false,
-              });
-              const m = new THREE.Mesh(extGeo, mat);
-              m.position.y = baseY;
-              m.renderOrder = 6;
-              hazardsRoot.add(m);
-
-              const edgeGeo = new THREE.EdgesGeometry(extGeo);
-              const edgeMat = new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.85, fog: false});
-              const edges = new THREE.LineSegments(edgeGeo, edgeMat);
-              edges.position.y = baseY;
-              edges.renderOrder = 7;
-              hazardsRoot.add(edges);
-            } else {
-              const flatGeo = new THREE.ShapeGeometry(shape);
-              flatGeo.rotateX(-Math.PI / 2);
-              const mat = new THREE.MeshBasicMaterial({
-                color,
-                transparent: true,
-                opacity: 0.22,
-                side: THREE.DoubleSide,
-                depthWrite: false,
-                fog: false,
-              });
-              const lineVerts: number[] = [];
-              for (let i = 0; i < ptsXZ.length; i++) {
-                const a = ptsXZ[i];
-                const b = ptsXZ[(i + 1) % ptsXZ.length];
-                lineVerts.push(a[0], 1.02, a[1], b[0], 1.02, b[1]);
-              }
-              const lGeo = new THREE.BufferGeometry();
-              lGeo.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3));
-              const lMat = new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.94, fog: false});
-              const activeWraps = camZoom < 4.5 ? wraps : [0];
-              for (const wrap of activeWraps) {
-                const m = new THREE.Mesh(flatGeo, mat);
-                m.position.set(wrap * MERCATOR_WORLD_M, 0.92, 0);
-                m.renderOrder = 7;
-                hazardsRoot.add(m);
-                const lSeg = new THREE.LineSegments(lGeo, lMat);
-                lSeg.position.x = wrap * MERCATOR_WORLD_M;
-                hazardsRoot.add(lSeg);
-              }
-            }
+            addHazardPoly(
+              tfr.coords,
+              color,
+              0.20,
+              0.9,
+              tfr.floorFt ?? 0,
+              Math.max(3000, tfr.ceilingFt ?? 18000),
+            );
+          } else if (isGlobe) {
+            const verts: number[] = [];
+            pushGlobeCircle(verts, tfr.centerLat, tfr.centerLon, 14_000, 10_500, 24);
+            const g = new THREE.BufferGeometry();
+            g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+            const m = new THREE.LineSegments(
+              g,
+              new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.88, depthTest: true, depthWrite: false, fog: false}),
+            );
+            m.renderOrder = -6;
+            hazardsRoot.add(m);
           } else {
             const mScale = mercatorScaleAtLat(tfr.centerLat);
             const rad = 9500 * mScale;
@@ -2955,12 +2963,16 @@ export const RadarMap: React.FC<RadarMapProps> = ({
               transparent: true,
               opacity: 0.85,
               side: THREE.DoubleSide,
+              depthTest: false,
               depthWrite: false,
               fog: false,
             });
-            const m = new THREE.Mesh(cGeo, cMat);
-            m.position.set(x, 1.02, z);
-            hazardsRoot.add(m);
+            for (const wrap of activeWraps) {
+              const m = new THREE.Mesh(cGeo, cMat);
+              m.position.set(x + wrap * MERCATOR_WORLD_M, 1.02, z);
+              m.renderOrder = -11;
+              hazardsRoot.add(m);
+            }
           }
         }
       }
@@ -2978,72 +2990,98 @@ export const RadarMap: React.FC<RadarMapProps> = ({
               : d.type === 'GDP'
                 ? '#F59E0B'
                 : '#0EA5E9';
+          const realRad = d.severity === 'HIGH' ? 28000 : 18000;
+          if (isGlobe) {
+            const verts: number[] = [];
+            pushGlobeCircle(verts, ap.lat, ap.lon, realRad, 9500, 28);
+            const g = new THREE.BufferGeometry();
+            g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+            const segs = new THREE.LineSegments(
+              g,
+              new THREE.LineBasicMaterial({color: ringColor, transparent: true, opacity: 0.8, depthTest: true, depthWrite: false, fog: false}),
+            );
+            segs.renderOrder = -6;
+            hazardsRoot.add(segs);
+            continue;
+          }
+
           const mScale = mercatorScaleAtLat(ap.lat);
-          const rad = (d.severity === 'HIGH' ? 28000 : 18000) * mScale;
+          const rad = realRad * mScale;
           const x = shortestWrappedX(ap.lon, originMx);
           const z = (latToMy(ap.lat) - originMy) * MERCATOR_WORLD_M;
+          const cGeo = new THREE.RingGeometry(rad * 0.94, rad, 36);
+          cGeo.rotateX(-Math.PI / 2);
+          const cMat = new THREE.MeshBasicMaterial({
+            color: ringColor,
+            transparent: true,
+            opacity: 0.78,
+            side: THREE.DoubleSide,
+            depthTest: false,
+            depthWrite: false,
+            fog: false,
+          });
+          for (const wrap of activeWraps) {
+            const m = new THREE.Mesh(cGeo, cMat);
+            m.position.set(x + wrap * MERCATOR_WORLD_M, 0.92, z);
+            m.renderOrder = -11;
+            hazardsRoot.add(m);
+          }
 
           if (is3D) {
-            const h = Math.min(capHazardY(14000, mScale), 5500 * mScale);
-            const cylGeo = new THREE.CylinderGeometry(rad, rad, h, 36, 1, true);
-            const cylMat = new THREE.MeshBasicMaterial({
+            const h = Math.min(capHazardY(14000, mScale), 3400 * mScale);
+            const ringVerts: number[] = [];
+            const segN = 32;
+            for (let i = 0; i < segN; i++) {
+              const a0 = (i / segN) * Math.PI * 2;
+              const a1 = ((i + 1) / segN) * Math.PI * 2;
+              const x0 = Math.cos(a0) * rad;
+              const z0 = Math.sin(a0) * rad;
+              const x1 = Math.cos(a1) * rad;
+              const z1 = Math.sin(a1) * rad;
+              ringVerts.push(x0, h, z0, x1, h, z1);
+              if (i % 4 === 0) ringVerts.push(x0, 1.0, z0, x0, h, z0);
+            }
+            const rGeo = new THREE.BufferGeometry();
+            rGeo.setAttribute('position', new THREE.Float32BufferAttribute(ringVerts, 3));
+            const rMat = new THREE.LineBasicMaterial({
               color: ringColor,
               transparent: true,
-              opacity: 0.10,
-              side: THREE.DoubleSide,
+              opacity: 0.68,
+              depthTest: false,
               depthWrite: false,
               fog: false,
             });
-            const cyl = new THREE.Mesh(cylGeo, cylMat);
-            cyl.position.set(x, h * 0.5, z);
-            cyl.renderOrder = 6;
-            hazardsRoot.add(cyl);
-
-            const edgeGeo = new THREE.EdgesGeometry(cylGeo);
-            const edgeMat = new THREE.LineBasicMaterial({color: ringColor, transparent: true, opacity: 0.72, fog: false});
-            const edge = new THREE.LineSegments(edgeGeo, edgeMat);
-            edge.position.set(x, h * 0.5, z);
-            edge.renderOrder = 7;
-            hazardsRoot.add(edge);
-          } else {
-            const cGeo = new THREE.RingGeometry(rad * 0.96, rad, 36);
-            cGeo.rotateX(-Math.PI / 2);
-            const cMat = new THREE.MeshBasicMaterial({
-              color: ringColor,
-              transparent: true,
-              opacity: 0.75,
-              side: THREE.DoubleSide,
-              depthWrite: false,
-              fog: false,
-            });
-            const m = new THREE.Mesh(cGeo, cMat);
-            m.position.set(x, 0.9, z);
-            hazardsRoot.add(m);
+            for (const wrap of activeWraps) {
+              const edge = new THREE.LineSegments(rGeo, rMat);
+              edge.position.set(x + wrap * MERCATOR_WORLD_M, 0, z);
+              edge.renderOrder = -3;
+              hazardsRoot.add(edge);
+            }
           }
         }
       }
 
       // User Location Beacon
       const uLoc = userLocationRef.current;
-      if (s.locateMeEnabled && uLoc) {
+      if (!isGlobe && s.locateMeEnabled && uLoc) {
         const mScale = mercatorScaleAtLat(uLoc.lat);
         const ux = shortestWrappedX(uLoc.lon, originMx);
         const uz = (latToMy(uLoc.lat) - originMy) * MERCATOR_WORLD_M;
         const haloG = new THREE.CircleGeometry(14000 * mScale, 32);
         haloG.rotateX(-Math.PI / 2);
-        const haloM = new THREE.MeshBasicMaterial({color: '#38BDF8', transparent: true, opacity: 0.12, depthWrite: false, fog: false});
+        const haloM = new THREE.MeshBasicMaterial({color: '#38BDF8', transparent: true, opacity: 0.12, depthTest: false, depthWrite: false, fog: false});
         const halo = new THREE.Mesh(haloG, haloM);
         halo.position.set(ux, 0.9, uz);
         const dotG = new THREE.CircleGeometry(1800 * mScale, 20);
         dotG.rotateX(-Math.PI / 2);
-        const dotM = new THREE.MeshBasicMaterial({color: '#0284C7', fog: false});
+        const dotM = new THREE.MeshBasicMaterial({color: '#0284C7', depthTest: false, fog: false});
         const dot = new THREE.Mesh(dotG, dotM);
         dot.position.set(ux, 1.0, uz);
         hazardsRoot.add(halo, dot);
       }
 
       // Dead-Reckoning Uncertainty Rings
-      if (s.showDrRings) {
+      if (!isGlobe && s.showDrRings) {
         for (const f of flightsRef.current) {
           if (!f.isEstimated || f.uncertaintyNm <= 0) continue;
           const mScale = mercatorScaleAtLat(f.lat);
@@ -3052,7 +3090,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           const fz = (latToMy(f.lat) - originMy) * MERCATOR_WORLD_M;
           const rg = new THREE.RingGeometry(rad * 0.94, rad, 28);
           rg.rotateX(-Math.PI / 2);
-          const rm = new THREE.MeshBasicMaterial({color: '#D97706', transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false, fog: false});
+          const rm = new THREE.MeshBasicMaterial({color: '#D97706', transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthTest: false, depthWrite: false, fog: false});
           const ring = new THREE.Mesh(rg, rm);
           ring.position.set(fx, 1.1, fz);
           hazardsRoot.add(ring);
@@ -3080,7 +3118,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       const iso = isolateSelectedRef.current;
 
       const trailWraps =
-        !isGlobe && camZoom < 4.5
+        !isGlobe && camZoom < 8.5
           ? anchorMx > 0.62
             ? [-1, 0, 1, 2]
             : anchorMx < 0.38
@@ -3497,8 +3535,8 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       const bearDelta = ((cam.targetBearingDeg - cam.bearingDeg + 540) % 360) - 180;
       cam.bearingDeg = (cam.bearingDeg + bearDelta * (1 - Math.exp(-12 * dt)) + 360) % 360;
 
-      if (cam.targetPitchDeg <= 10 && cam.targetZoom < MIN_ZOOM_FLAT) {
-        cam.targetZoom = MIN_ZOOM_FLAT;
+      if (cam.targetZoom < MIN_ZOOM_GLOBE) {
+        cam.targetZoom = MIN_ZOOM_GLOBE;
       }
 
       const s = settingsRef.current;
@@ -3513,7 +3551,13 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         dirtyRef.current.airfields = true;
         dirtyRef.current.hazards = true;
         dirtyRef.current.clouds = true;
+        dirtyRef.current.dayNight = true;
+        dirtyRef.current.atc = true;
+        dirtyRef.current.oceanic = true;
+        dirtyRef.current.wxLayers = true;
+        dirtyTimezones = true;
         if (!isGlobe) {
+          lastTileHash = '';
           lastAirfieldScanMs = 0;
           lastAirfieldSyncMs = 0;
         }
@@ -3523,18 +3567,13 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       ringInstMat.uniforms.uGlobeMode.value = isGlobe ? 1.0 : 0.0;
       ringInstMat.depthTest = isGlobe;
 
-      const preGlobeBlend =
-        !isGlobe && cam.pitchDeg > 10 && cam.zoom < 6.45
-          ? 1 - THREE.MathUtils.smoothstep(cam.zoom, GLOBE_ENTER_ZOOM, 6.45)
-          : 0;
-      const globePitchAlpha = THREE.MathUtils.smoothstep(cam.pitchDeg, 10, 18);
+      const globeOrbitalMix = isGlobe
+        ? THREE.MathUtils.smoothstep(GLOBE_ENTER_ZOOM - cam.zoom, 0.15, 1.85)
+        : 0;
+      const globePitchAlpha = THREE.MathUtils.smoothstep(cam.pitchDeg, 8, 22);
       const globeSpaceAlpha = isGlobe
-        ? THREE.MathUtils.clamp(
-            THREE.MathUtils.smoothstep(GLOBE_ENTER_ZOOM - cam.zoom, 0, 1.05) * globePitchAlpha,
-            0.12,
-            1.0,
-          )
-        : preGlobeBlend * 0.12;
+        ? THREE.MathUtils.clamp(globeOrbitalMix * (0.42 + 0.58 * globePitchAlpha), 0, 1.0)
+        : 0;
 
       tileManager.syncZoomAndTheme(cam.zoom, mPerPx, effectiveStyle);
       const originMx = cam.mx;
@@ -3553,16 +3592,21 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       const twilightWeight = THREE.MathUtils.clamp(1.0 - Math.abs(_sunDir.y - 0.05) / 0.22, 0, 1);
       const cloudAtten = computeCloudSunAttenuation(avgCloudCover01);
 
-      // Smoothly blend background sky from atmospheric horizon into cosmic slate across 2D <-> 3D Globe handoff
+      // Smoothly blend background sky from map/horizon base into cosmic slate across 2D <-> 3D Globe handoff
       const flatBgBase = new THREE.Color(isNightTerrain ? '#242423' : '#f2f2ee');
       const spaceBgCol = new THREE.Color(isNightTerrain ? '#050811' : '#0b1220');
-      const bgMixCol = is3D
-        ? _colDayHorizon
-            .clone()
-            .lerp(_colDuskHorizon, twilightWeight * 0.65)
-            .lerp(_colNightHorizon, Math.max(skyNight, isNightTerrain ? 0.55 : 0))
-            .lerp(spaceBgCol, globeSpaceAlpha)
-        : flatBgBase;
+      const horizonMixCol = _colDayHorizon
+        .clone()
+        .lerp(_colDuskHorizon, twilightWeight * 0.65)
+        .lerp(_colNightHorizon, Math.max(skyNight, isNightTerrain ? 0.55 : 0));
+      const bgMixCol = isGlobe
+        ? (is3D ? horizonMixCol.lerp(flatBgBase, 1 - globePitchAlpha) : flatBgBase.clone()).lerp(
+            spaceBgCol,
+            globeSpaceAlpha,
+          )
+        : is3D
+          ? horizonMixCol
+          : flatBgBase;
       (scene.background as THREE.Color).copy(bgMixCol);
 
       if (isGlobe) {
@@ -3572,6 +3616,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         globeEarth.update({
           visible: true,
           opacity: 1.0,
+          orbitalMix: globeOrbitalMix,
           spaceOpacity: globeSpaceAlpha,
           style: effectiveStyle,
           cameraPos: camera.position,
@@ -3591,6 +3636,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       } else {
         globeEarth.update({
           visible: false,
+          orbitalMix: 0,
           style: effectiveStyle,
           cameraPos: camera.position,
           cameraFar: camera.far,
@@ -3612,15 +3658,15 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           skyMat.uniforms.uTime.value = nowMs * 0.001;
           skyMat.uniforms.uHaze.value = THREE.MathUtils.clamp(0.24 + avgCloudCover01 * 0.35, 0.15, 0.88);
           skyMat.uniforms.uCloudOvercast.value = avgCloudCover01;
-          skyMat.uniforms.uNightFactor.value = Math.max(skyNight, preGlobeBlend * 0.78);
+          skyMat.uniforms.uNightFactor.value = skyNight;
 
           horizonFog.color
             .copy(_colDayHorizon)
             .lerp(_colOvercastHorizon, avgCloudCover01 * 0.55 * (1 - skyNight))
             .lerp(_colDuskHorizon, twilightWeight * 0.72 * (1 - avgCloudCover01 * 0.45))
-            .lerp(_colNightHorizon, Math.max(skyNight, preGlobeBlend * 0.82));
+            .lerp(_colNightHorizon, skyNight);
           const pitchFade = THREE.MathUtils.smoothstep(cam.pitchDeg, 12, 46);
-          horizonFog.density = (0.045 / Math.max(8500, camDist * 2.2)) * pitchFade * (1 - preGlobeBlend * 0.45);
+          horizonFog.density = (0.045 / Math.max(8500, camDist * 2.2)) * pitchFade;
           scene.fog = horizonFog;
         } else {
           skyDome.visible = false;
@@ -3710,16 +3756,78 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         }
       }
 
-      // Toggle flat-only surface layers off cleanly while orbiting the 3D WGS84 Globe
+      // Keep global aeronautical layers & hazards visible in BOTH flat and globe modes!
       tileManager.getGroup().visible = !isGlobe;
-      aviationOverlays.root.visible = !isGlobe;
+      aviationOverlays.root.visible = true;
+      aviationOverlays.rebuildEnrouteVisible(!isGlobe);
       airfieldsRoot.visible = !isGlobe;
       buildingsManager.getGroup().visible = !isGlobe;
-      hazardsRoot.visible = !isGlobe;
+      hazardsRoot.visible = true;
       cloudsRoot.visible = !isGlobe;
 
-      // 1) Update Basemap Tiles + Flat Overlays (Flat mode only)
+      // 1b) Update Day/Night Line, Time Zones, ATC Boundaries & Oceanic Tracks (Flat + Globe continuous)
+      if (dirtyRef.current.dayNight) {
+        dirtyRef.current.dayNight = false;
+        aviationOverlays.rebuildDayNight(
+          worldAnchorRef.mx,
+          worldAnchorRef.my,
+          s.showDayNightLine,
+          isNightTerrain,
+          isGlobe,
+        );
+      }
+      if (dirtyTimezones || rebasedAnchor || dirtyRef.current.atc) {
+        dirtyTimezones = false;
+        aviationOverlays.rebuildTimeZones(
+          worldAnchorRef.mx,
+          worldAnchorRef.my,
+          Boolean(s.showTimeZones),
+          isNightTerrain,
+          isGlobe,
+        );
+      }
+      if (dirtyRef.current.atc) {
+        dirtyRef.current.atc = false;
+        aviationOverlays.rebuildAtcBoundaries(
+          worldAnchorRef.mx,
+          worldAnchorRef.my,
+          s.showAtcBoundaries,
+          isNightTerrain,
+          isGlobe,
+        );
+      }
+      if (dirtyRef.current.oceanic) {
+        dirtyRef.current.oceanic = false;
+        aviationOverlays.rebuildOceanicTracks(
+          worldAnchorRef.mx,
+          worldAnchorRef.my,
+          s.showOceanicTracks,
+          isNightTerrain,
+          isGlobe,
+        );
+      }
+
+      const wl = s.wxLayers ?? DEFAULT_WX_LAYERS;
+      if (dirtyWxLayers || rebasedAnchor || dirtyRef.current.wxLayers) {
+        dirtyWxLayers = false;
+        dirtyRef.current.wxLayers = false;
+        aviationOverlays.rebuildWeatherLayers(worldAnchorRef.mx, worldAnchorRef.my, {
+          wxLayers: wl,
+          zoom: cam.zoom,
+          isNightTerrain,
+          isGlobe,
+        });
+      }
+
+      // 1) Update Basemap Tiles + Enroute Layers (Flat mode)
       const zoomBand = Math.floor(cam.zoom / 1.5);
+      const hazardKey = `${isGlobe ? 'G' : worldAnchorRef.mx.toFixed(3)}|${isGlobe ? 'G' : worldAnchorRef.my.toFixed(3)}|${is3D}|${isGlobe}|${zoomBand}`;
+      if (dirtyRef.current.hazards || hazardKey !== lastHazardKey) {
+        dirtyRef.current.hazards = false;
+        lastHazardKey = hazardKey;
+        rebuildHazards(worldAnchorRef.mx, worldAnchorRef.my, is3D, cam.zoom, isGlobe);
+      }
+
       if (!isGlobe) {
         const rv = rainviewerRef.current;
         const rvFrame = rv && rv.frames.length > 0 ? rv.frames[radarFrameIdxRef.current] ?? rv.frames[rv.frames.length - 1] : null;
@@ -3748,39 +3856,6 @@ export const RadarMap: React.FC<RadarMapProps> = ({
             fovDeg: FOV_DEG,
             pitchDeg: cam.pitchDeg,
           });
-        }
-
-        // 1b) Update Day/Night Line, Time Zones, ATC Boundaries, Oceanic Tracks, Enroute Charts & Weather Vector Layers
-        if (dirtyRef.current.dayNight) {
-          dirtyRef.current.dayNight = false;
-          aviationOverlays.rebuildDayNight(worldAnchorRef.mx, worldAnchorRef.my, s.showDayNightLine, isNightTerrain);
-        }
-        if (dirtyTimezones || rebasedAnchor || dirtyRef.current.atc) {
-          dirtyTimezones = false;
-          aviationOverlays.rebuildTimeZones(
-            worldAnchorRef.mx,
-            worldAnchorRef.my,
-            Boolean(s.showTimeZones),
-            isNightTerrain,
-          );
-        }
-        if (dirtyRef.current.atc) {
-          dirtyRef.current.atc = false;
-          aviationOverlays.rebuildAtcBoundaries(
-            worldAnchorRef.mx,
-            worldAnchorRef.my,
-            s.showAtcBoundaries,
-            isNightTerrain,
-          );
-        }
-        if (dirtyRef.current.oceanic) {
-          dirtyRef.current.oceanic = false;
-          aviationOverlays.rebuildOceanicTracks(
-            worldAnchorRef.mx,
-            worldAnchorRef.my,
-            s.showOceanicTracks,
-            isNightTerrain,
-          );
         }
 
         // Fetch viewport enroute airways + waypoints when bounds/zoom bracket shifts
@@ -3824,8 +3899,7 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           });
         }
 
-        // Fetch & rebuild Weather Hazard / Wind Barb / Volcanic / PIREP / Lightning / Fog + 3D Cloud layers
-        const wl = s.wxLayers ?? DEFAULT_WX_LAYERS;
+        // Fetch Weather Hazard / Wind Barb / Volcanic / PIREP / Lightning / Fog + 3D Cloud layers
         const wantsVectorWx =
           wl.windBarbs || wl.sigwx || wl.airepsPireps || wl.volcanic || wl.lightning || wl.fog;
         const wantsGridWx = wantsVectorWx || (is3D && cam.zoom >= 5.0);
@@ -3855,15 +3929,6 @@ export const RadarMap: React.FC<RadarMapProps> = ({
                 wxLayerFetchInFlight = false;
               });
           }
-        }
-        if (dirtyWxLayers || rebasedAnchor || dirtyRef.current.wxLayers) {
-          dirtyWxLayers = false;
-          dirtyRef.current.wxLayers = false;
-          aviationOverlays.rebuildWeatherLayers(worldAnchorRef.mx, worldAnchorRef.my, {
-            wxLayers: wl,
-            zoom: cam.zoom,
-            isNightTerrain,
-          });
         }
 
         // 2) Persistent GPU Airfields Layer (GLUED to worldAnchorRef inside stableAnchorRoot!)
@@ -3992,13 +4057,6 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           originMy: worldAnchorRef.my,
           nightFactor: isNightTerrain ? 0.92 : 0.0,
         });
-
-        const hazardKey = `${worldAnchorRef.mx.toFixed(3)}|${worldAnchorRef.my.toFixed(3)}|${is3D}|${zoomBand}`;
-        if (dirtyRef.current.hazards || hazardKey !== lastHazardKey) {
-          dirtyRef.current.hazards = false;
-          lastHazardKey = hazardKey;
-          rebuildHazards(worldAnchorRef.mx, worldAnchorRef.my, is3D, cam.zoom);
-        }
       }
 
       // 3) Rebuild Trails (Mercator OR 3D Globe Spherical Arcs)
@@ -4083,9 +4141,16 @@ export const RadarMap: React.FC<RadarMapProps> = ({
       let used3DCount = 0;
       let inst2DCount = 0;
       let ringCount = 0;
-      const MAX_3D_MODELS = isSoftwareGl ? 12 : cam.zoom >= 10.0 ? 56 : cam.zoom >= 7.2 ? 24 : 8;
-      const flatHalfScreenWorldX = !isGlobe ? 0.52 * w * mPerPx * 1.15 : 0;
-      const planeWraps = !isGlobe && cam.zoom < 4.5 ? [-1, 0, 1] : [0];
+      const MAX_3D_MODELS = isSoftwareGl ? 18 : cam.zoom >= 9.2 ? 84 : 42;
+      const flatHalfScreenWorldX = !isGlobe ? 0.65 * w * mPerPx * (is3D ? 2.4 : 1.35) : 0;
+      const planeWraps =
+        !isGlobe && cam.zoom < 8.5
+          ? originMx > 0.62
+            ? [-1, 0, 1, 2]
+            : originMx < 0.38
+              ? [-2, -1, 0, 1]
+              : [-1, 0, 1]
+          : [0];
 
       const selId = selectedFlightRef.current?.id ?? null;
       const useAirnavYellow = s.aircraft3DStyle === 'airnav-yellow';
@@ -4238,24 +4303,26 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
         const basePx = s.planeSize;
         const zoomIconScale =
-          cam.zoom < 6.8
-            ? THREE.MathUtils.clamp(0.42 + ((cam.zoom - 1.65) / (6.8 - 1.65)) * 0.58, 0.42, 1.0)
+          cam.zoom < 9.2
+            ? THREE.MathUtils.clamp(0.26 + ((cam.zoom - 1.65) / (9.2 - 1.65)) * 0.74, 0.26, 1.0)
             : 1.0;
         const rawIconPx = emerg
-          ? Math.max(basePx + 5, 24)
+          ? Math.max(basePx + 4 * zoomIconScale, 10 + 12 * zoomIconScale)
           : isSelected
-            ? basePx + 6
+            ? basePx + 4.5 * zoomIconScale
             : dbMeta
-              ? Math.max(basePx + 2, 19)
+              ? Math.max(basePx + 1.5 * zoomIconScale, 9 + 9 * zoomIconScale)
               : f.onGround
-                ? Math.max(12, basePx - 3)
+                ? Math.max(11, basePx - 3)
                 : basePx;
-        const iconPx = Math.max(7, Math.min(38, rawIconPx * zoomIconScale));
+        const iconPx = Math.max(5.5, Math.min(38, rawIconPx * zoomIconScale));
 
         const renderAs3D =
           is3D &&
-          (isSelected || Boolean(emerg) || (!isGlobe && cam.zoom >= 7.2 && used3DCount < MAX_3D_MODELS));
-        let hitRadiusPx = Math.max(14, iconPx * 0.78);
+          ((isSelected || Boolean(emerg))
+            ? cam.zoom >= 5.6
+            : !isGlobe && cam.zoom >= 6.4 && used3DCount < MAX_3D_MODELS);
+        let hitRadiusPx = Math.max(13, iconPx * 0.78);
 
         if (renderAs3D) {
           used3DCount++;
@@ -4284,10 +4351,10 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
           const realLenM = (modelClass === 'a380' || modelClass === 'heavy4' ? 68 : modelClass === 'widebody' ? 60 : 42) * mScale;
           const desiredWorldLen = isGlobe
-            ? iconPx * 2.25 * mPerPxLocal
-            : Math.max(realLenM * 1.45, iconPx * 1.85 * mPerPxLocal);
+            ? iconPx * 2.15 * mPerPxLocal
+            : Math.max(realLenM * 1.75, iconPx * 2.45 * mPerPxLocal);
           const s3 = desiredWorldLen / 6.0;
-          hitRadiusPx = Math.max(18, Math.min(84, (desiredWorldLen * 0.55) / Math.max(0.05, mPerPxLocal)));
+          hitRadiusPx = Math.max(16, Math.min(84, (desiredWorldLen * 0.55) / Math.max(0.05, mPerPxLocal)));
 
           const flushWy = !isGlobe && f.onGround ? Math.max(1.2, -rec.handle.groundContactOffsetY * s3) : wy;
           rec.handle.group.visible = true;
@@ -4370,13 +4437,23 @@ export const RadarMap: React.FC<RadarMapProps> = ({
         }
 
         // Screen-space projection for fast picking + zoom-dependent HUD label LOD (~8Hz)
+        for (const hitWrap of planeWraps) {
+          const hitWx = wx + hitWrap * MERCATOR_WORLD_M;
+          if (hitWrap !== 0 && Math.abs(hitWx) > flatHalfScreenWorldX) continue;
+          _projVec.set(hitWx, wy, wz).project(camera);
+          if (_projVec.z >= -1 && _projVec.z <= 1) {
+            const sx = (_projVec.x * 0.5 + 0.5) * w;
+            const sy = (-_projVec.y * 0.5 + 0.5) * h;
+            if (sx >= -40 && sy >= -40 && sx <= w + 40 && sy <= h + 40) {
+              nextHits.push({x: sx, y: sy, r: hitRadiusPx, flight: f});
+            }
+          }
+        }
         _projVec.set(wx, wy, wz).project(camera);
         if (_projVec.z >= -1 && _projVec.z <= 1) {
           const sx = (_projVec.x * 0.5 + 0.5) * w;
           const sy = (-_projVec.y * 0.5 + 0.5) * h;
           if (sx >= -40 && sy >= -40 && sx <= w + 40 && sy <= h + 40) {
-            nextHits.push({x: sx, y: sy, r: hitRadiusPx, flight: f});
-
             if (shouldSyncHud && candidateTags.length < 180) {
               const allowLowZoomTag = cam.zoom >= 3.2 || isSelected || Boolean(emerg);
               const allowGroundLbl = plOpts.showOnGround || isSelected || Boolean(emerg);
@@ -4831,14 +4908,14 @@ export const RadarMap: React.FC<RadarMapProps> = ({
 
         // Project collision-culled TimeZone, ATC FIR, Oceanic Track, Airway, Waypoint & WX HUD labels
         const nextNav: Array<AviationHudLabel & {x: number; y: number}> = [];
-        if (!isGlobe) {
+        {
           const rawNav = aviationOverlays.getHudLabels({
             showAtcBoundaries: s.showAtcBoundaries,
             showTimeZones: Boolean(s.showTimeZones),
             showOceanicTracks: s.showOceanicTracks,
-            showHighAirways: s.showHighAirways,
-            showLowAirways: s.showLowAirways,
-            showWaypoints: s.showWaypoints,
+            showHighAirways: !isGlobe && s.showHighAirways,
+            showLowAirways: !isGlobe && s.showLowAirways,
+            showWaypoints: !isGlobe && s.showWaypoints,
             zoom: cam.zoom,
           });
           const maxNavLabels = cam.zoom < 4.5 ? 10 : 20;
@@ -4847,9 +4924,15 @@ export const RadarMap: React.FC<RadarMapProps> = ({
           for (const lbl of rawNav) {
             if (nextNav.length >= maxNavLabels) break;
             if (seenNavIds.has(lbl.id)) continue;
-            const lx = shortestWrappedX(lbl.lon, originMx);
-            const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
-            _projVec.set(lx, 1, lz).project(camera);
+            if (isGlobe) {
+              latLonAltToGlobeVec3(lbl.lat, lbl.lon, 9500, _globePt);
+              if (!isGlobePointVisible(_globePt, camera.position)) continue;
+              _projVec.copy(_globePt).project(camera);
+            } else {
+              const lx = shortestWrappedX(lbl.lon, originMx);
+              const lz = (latToMy(lbl.lat) - originMy) * MERCATOR_WORLD_M;
+              _projVec.set(lx, 1, lz).project(camera);
+            }
             if (_projVec.z < -1 || _projVec.z > 1) continue;
             const sx = (_projVec.x * 0.5 + 0.5) * w;
             const sy = (-_projVec.y * 0.5 + 0.5) * h;

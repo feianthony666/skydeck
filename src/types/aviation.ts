@@ -730,6 +730,6 @@ export interface RadarSettings {
   apiBaseUrl?: string;
 }
 
-export type AppView = 'radar' | 'history' | 'taxi' | 'planner' | 'cockpit';
+export type AppView = 'radar' | 'history' | 'taxi' | 'planner' | 'cockpit' | 'trips';
 export type CockpitCameraPreset = 'captain' | 'hud' | 'overhead' | 'pedestal' | 'wing' | 'chase';
 

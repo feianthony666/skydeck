@@ -422,13 +422,16 @@ const GLOBE_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uBorderTex;
   uniform vec3 uSunDir;
   uniform vec3 uLand;
+  uniform vec3 uLandDeep;
   uniform vec3 uWater;
+  uniform vec3 uWaterDeep;
   uniform vec3 uVeg;
   uniform vec3 uRes;
   uniform vec3 uBldg;
   uniform vec3 uBorderCountry;
   uniform vec3 uBorderSub;
   uniform float uIsDarkTheme;
+  uniform float uOrbitalMix;
   uniform float uOpacity;
   varying vec2 vUv;
   varying vec3 vWorldNormal;
@@ -465,46 +468,48 @@ const GLOBE_FRAGMENT_SHADER = /* glsl */ `
     vec4 mask = texture2D(uTerrainTex, mercUv);
     vec4 brd = texture2D(uBorderTex, mercUv);
 
-    float polarIce = smoothstep(1.36, 1.49, abs(latRad));
+    float polarIce = smoothstep(1.36, 1.49, abs(latRad)) * uOrbitalMix;
     float waterMask = clamp(mask.r, 0.0, 1.0) * (1.0 - polarIce * 0.55);
     float vegMask = clamp(mask.g, 0.0, 1.0);
     float builtMask = clamp(mask.b, 0.0, 1.0);
 
-    // Subtle procedural micro-relief so continents feel tangible without clutter
+    // Match exact GPU_THEME_PALETTES at handoff (uOrbitalMix = 0), gradually enriching relief & orbital ocean depth
     float grain = noise2(vec2(vUv.x * 160.0, vUv.y * 80.0));
-    vec3 landCol = mix(uLand, uVeg, vegMask * 0.85);
+    vec3 baseLandCol = mix(uLand, uLandDeep, uOrbitalMix);
+    vec3 landCol = mix(baseLandCol, uVeg, vegMask * 0.85);
     landCol = mix(landCol, uRes, smoothstep(0.08, 0.42, builtMask) * 0.72);
     landCol = mix(landCol, uBldg, smoothstep(0.45, 0.85, builtMask) * 0.65);
-    landCol *= (0.94 + grain * 0.11);
+    landCol *= mix(1.0, 0.94 + grain * 0.11, uOrbitalMix);
 
     // Subtle polar ice-cap tint for Antarctica/Arctic beyond Mercator edge
     vec3 iceCol = mix(vec3(0.92, 0.95, 0.98), vec3(0.26, 0.30, 0.35), uIsDarkTheme);
     landCol = mix(landCol, iceCol, polarIce * (1.0 - step(0.5, mask.r) * 0.65));
 
-    // Ocean subtle depth modulation
-    vec3 oceanCol = uWater * (0.94 + 0.08 * sin(vUv.y * 18.0 + grain * 2.5));
+    // Ocean modulation blends cleanly from exact map water color at handoff -> rich sea-slate in orbit
+    vec3 orbitalOcean = uWaterDeep * (0.94 + 0.08 * sin(vUv.y * 18.0 + grain * 2.5));
+    vec3 oceanCol = mix(uWater, orbitalOcean, uOrbitalMix);
     vec3 surfCol = mix(landCol, oceanCol, waterMask);
 
     // Country & sub-national borders from MapTiler vector data
-    surfCol = mix(surfCol, uBorderSub, clamp(brd.g, 0.0, 1.0) * 0.48);
-    surfCol = mix(surfCol, uBorderCountry, clamp(brd.r, 0.0, 1.0) * 0.82);
+    surfCol = mix(surfCol, uBorderSub, clamp(brd.g, 0.0, 1.0) * 0.52);
+    surfCol = mix(surfCol, uBorderCountry, clamp(brd.r, 0.0, 1.0) * 0.85);
 
-    // Subtle aviation graticule every 30 degrees (low contrast, non-distracting)
+    // Subtle aviation graticule every 30 degrees fades in only as you orbit out
     float lonDeg = (vUv.x - 0.5) * 360.0;
     float latDeg = (vUv.y - 0.5) * 180.0;
     float gridLon = 1.0 - smoothstep(0.0, 0.22, abs(mod(lonDeg + 15.0, 30.0) - 15.0));
     float gridLat = 1.0 - smoothstep(0.0, 0.22, abs(mod(latDeg + 15.0, 30.0) - 15.0));
     float gridMask = max(gridLon * smoothstep(82.0, 62.0, abs(latDeg)), gridLat);
     vec3 gridCol = mix(vec3(0.45, 0.58, 0.70), vec3(0.32, 0.42, 0.54), uIsDarkTheme);
-    surfCol = mix(surfCol, gridCol, gridMask * 0.14);
+    surfCol = mix(surfCol, gridCol, gridMask * 0.14 * uOrbitalMix);
 
     // Real-time Astronomical Day/Night Solar Terminator + Ocean Specular + Night City Lights
     float ndl = dot(N, L);
     float dayMix = smoothstep(-0.14, 0.14, ndl);
     float twilight = exp(-ndl * ndl * 46.0);
 
-    vec3 dayLight = surfCol * (0.86 + 0.28 * max(ndl, 0.0));
-    vec3 nightShade = mix(vec3(0.44, 0.48, 0.56), vec3(0.38, 0.42, 0.52), uIsDarkTheme);
+    vec3 dayLight = surfCol * (0.88 + 0.24 * max(ndl, 0.0));
+    vec3 nightShade = mix(vec3(0.48, 0.52, 0.60), vec3(0.42, 0.46, 0.56), uIsDarkTheme);
     vec3 nightBase = surfCol * nightShade;
 
     // Subtle warm city lights over urban footprints in the night hemisphere
@@ -513,22 +518,23 @@ const GLOBE_FRAGMENT_SHADER = /* glsl */ `
     float citySpark = smoothstep(0.35, 0.9, noise2(vec2(vUv.x * 520.0, vUv.y * 260.0)));
     nightBase += vec3(1.0, 0.78, 0.40) * cityGlow * (0.45 + 0.55 * citySpark) * mix(0.24, 0.42, uIsDarkTheme);
 
-    vec3 litCol = mix(nightBase, dayLight, dayMix);
-    litCol += vec3(0.95, 0.52, 0.26) * twilight * (1.0 - waterMask * 0.35) * 0.08;
+    vec3 orbitalCol = mix(nightBase, dayLight, dayMix);
+    orbitalCol += vec3(0.95, 0.52, 0.26) * twilight * (1.0 - waterMask * 0.35) * 0.08;
 
     // Subtle ocean solar specular glint
     vec3 H = normalize(L + V);
     float spec = pow(max(dot(N, H), 0.0), 42.0) * waterMask * max(ndl, 0.0);
-    litCol += vec3(0.85, 0.92, 1.0) * spec * mix(0.14, 0.22, uIsDarkTheme);
+    orbitalCol += vec3(0.85, 0.92, 1.0) * spec * mix(0.14, 0.22, uIsDarkTheme);
 
     // Thin atmospheric horizon Fresnel scattering on the planet surface edge
     float fresnel = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.4);
     vec3 rimDay = vec3(0.40, 0.68, 0.98);
     vec3 rimNight = vec3(0.12, 0.22, 0.42);
     vec3 rimCol = mix(rimNight, rimDay, smoothstep(-0.22, 0.28, ndl));
-    litCol += rimCol * fresnel * mix(0.28, 0.42, dayMix);
+    orbitalCol += rimCol * fresnel * mix(0.26, 0.40, dayMix);
 
-    gl_FragColor = vec4(litCol, uOpacity);
+    vec3 finalCol = mix(surfCol, orbitalCol, uOrbitalMix);
+    gl_FragColor = vec4(finalCol, uOpacity);
     #include <colorspace_fragment>
   }
 `;
@@ -607,11 +613,11 @@ function paintZ2BordersTile(
       const isCountry = bName === 'country_border' || bName === 'country_border_disputed' || lvl <= 2;
       if (isCountry) {
         ctx.strokeStyle = 'rgb(255, 0, 0)';
-        ctx.lineWidth = 1.65;
+        ctx.lineWidth = tileSize >= 1024 ? 2.2 : 1.65;
         drawBorderLines(ctx, f.rings, sf, ox, oy);
       } else {
         ctx.strokeStyle = 'rgb(0, 220, 0)';
-        ctx.lineWidth = 0.85;
+        ctx.lineWidth = tileSize >= 1024 ? 1.15 : 0.85;
         drawBorderLines(ctx, f.rings, sf, ox, oy);
       }
     }
@@ -640,19 +646,21 @@ export class GlobeEarthManager {
   private borderTex: THREE.CanvasTexture;
 
   private paintedZ2Keys = new Set<string>();
+  private paintedZ3Keys = new Set<string>();
   private currentTheme: BasemapVariant | null = null;
 
   constructor(maxAnisotropy: number) {
     this.group.visible = false;
 
-    // 1. 2048x2048 World Semantic Terrain & Border Atlases populated from shared z=2 MVT tiles (4x4 grid)
+    // 1. 4096x4096 World Semantic Terrain & Border Atlases populated from z=2 tiles (1024px) + cached z=3 tiles (512px)
+    const atlasDim = 4096;
     this.terrainCanvas = document.createElement('canvas');
-    this.terrainCanvas.width = 2048;
-    this.terrainCanvas.height = 2048;
+    this.terrainCanvas.width = atlasDim;
+    this.terrainCanvas.height = atlasDim;
     this.terrainCtx = this.terrainCanvas.getContext('2d')!;
     // Clean ocean base before tiles arrive
     this.terrainCtx.fillStyle = 'rgb(255, 0, 0)';
-    this.terrainCtx.fillRect(0, 0, 2048, 2048);
+    this.terrainCtx.fillRect(0, 0, atlasDim, atlasDim);
 
     this.terrainTex = new THREE.CanvasTexture(this.terrainCanvas);
     this.terrainTex.colorSpace = THREE.NoColorSpace;
@@ -664,11 +672,11 @@ export class GlobeEarthManager {
     this.terrainTex.generateMipmaps = true;
 
     this.borderCanvas = document.createElement('canvas');
-    this.borderCanvas.width = 2048;
-    this.borderCanvas.height = 2048;
+    this.borderCanvas.width = atlasDim;
+    this.borderCanvas.height = atlasDim;
     this.borderCtx = this.borderCanvas.getContext('2d')!;
     this.borderCtx.fillStyle = '#000000';
-    this.borderCtx.fillRect(0, 0, 2048, 2048);
+    this.borderCtx.fillRect(0, 0, atlasDim, atlasDim);
 
     this.borderTex = new THREE.CanvasTexture(this.borderCanvas);
     this.borderTex.colorSpace = THREE.NoColorSpace;
@@ -704,7 +712,7 @@ export class GlobeEarthManager {
     this.group.add(this.spaceDome);
 
     // 3. WGS84 3D Earth Sphere
-    this.earthGeo = createWgs84GlobeGeometry(128, 96);
+    this.earthGeo = createWgs84GlobeGeometry(144, 108);
     this.earthMat = new THREE.ShaderMaterial({
       vertexShader: GLOBE_VERTEX_SHADER,
       fragmentShader: GLOBE_FRAGMENT_SHADER,
@@ -715,13 +723,16 @@ export class GlobeEarthManager {
         uBorderTex: {value: this.borderTex},
         uSunDir: {value: new THREE.Vector3(0.4, 0.2, 0.89).normalize()},
         uLand: {value: new THREE.Color('#242423')},
+        uLandDeep: {value: new THREE.Color('#282b2e')},
         uWater: {value: new THREE.Color('#303436')},
+        uWaterDeep: {value: new THREE.Color('#141c24')},
         uVeg: {value: new THREE.Color('#2f332d')},
         uRes: {value: new THREE.Color('#222221')},
         uBldg: {value: new THREE.Color('#1f1f1e')},
         uBorderCountry: {value: new THREE.Color('#72757a')},
         uBorderSub: {value: new THREE.Color('#585a5e')},
         uIsDarkTheme: {value: 1.0},
+        uOrbitalMix: {value: 1.0},
         uOpacity: {value: 1.0},
       },
     });
@@ -758,44 +769,72 @@ export class GlobeEarthManager {
     this.currentTheme = style;
     const pal = GPU_THEME_PALETTES[style];
     this.earthMat.uniforms.uLand.value.set(pal.land);
-    // Give Earth oceans a subtly richer deep sea-slate separation from land at planetary zoom
+    this.earthMat.uniforms.uWater.value.set(pal.water);
+    this.earthMat.uniforms.uVeg.value.set(pal.vegetation);
+    this.earthMat.uniforms.uRes.value.set(pal.residential);
+    this.earthMat.uniforms.uBldg.value.set(pal.building);
+    this.earthMat.uniforms.uBorderCountry.value.set(pal.borderCountry);
+    this.earthMat.uniforms.uBorderSub.value.set(pal.borderSub);
+
     if (style === 'maptiler-dark') {
-      this.earthMat.uniforms.uWater.value.set('#141c24');
-      this.earthMat.uniforms.uLand.value.set('#282b2e');
-      this.earthMat.uniforms.uVeg.value.set('#27312a');
-      this.earthMat.uniforms.uBorderCountry.value.set('#64748b');
-      this.earthMat.uniforms.uBorderSub.value.set('#475569');
+      this.earthMat.uniforms.uLandDeep.value.set('#282b2e');
+      this.earthMat.uniforms.uWaterDeep.value.set('#141c24');
       this.earthMat.uniforms.uIsDarkTheme.value = 1.0;
       this.spaceMat.uniforms.uIsDarkTheme.value = 1.0;
     } else {
-      this.earthMat.uniforms.uWater.value.set('#b8d4e8');
-      this.earthMat.uniforms.uVeg.value.set(pal.vegetation);
-      this.earthMat.uniforms.uBorderCountry.value.set('#ffffff');
-      this.earthMat.uniforms.uBorderSub.value.set('#e2e8f0');
+      this.earthMat.uniforms.uLandDeep.value.set(pal.land);
+      this.earthMat.uniforms.uWaterDeep.value.set('#b4d1e6');
       this.earthMat.uniforms.uIsDarkTheme.value = 0.0;
       this.spaceMat.uniforms.uIsDarkTheme.value = 0.0;
     }
-    this.earthMat.uniforms.uRes.value.set(pal.residential);
-    this.earthMat.uniforms.uBldg.value.set(pal.building);
   }
 
   public syncWorldTiles(tileManager: GpuTileManager) {
-    if (this.paintedZ2Keys.size >= 16) return;
     let updated = false;
-    for (let ty = 0; ty < 4; ty++) {
-      for (let tx = 0; tx < 4; tx++) {
-        const key = `${tx}|${ty}`;
-        if (this.paintedZ2Keys.has(key)) continue;
-        const mvt = tileManager.getMvtTileIfReady(2, tx, ty);
-        if (!mvt) continue;
+    if (this.paintedZ2Keys.size < 16) {
+      for (let ty = 0; ty < 4; ty++) {
+        for (let tx = 0; tx < 4; tx++) {
+          const key = `${tx}|${ty}`;
+          if (this.paintedZ2Keys.has(key)) continue;
+          const mvt = tileManager.getMvtTileIfReady(2, tx, ty);
+          if (!mvt) continue;
 
-        const tileCanvas = buildSemanticTerrainCanvas(mvt, 512);
-        this.terrainCtx.drawImage(tileCanvas, tx * 512, ty * 512);
-        paintZ2BordersTile(this.borderCtx, mvt, 512, tx * 512, ty * 512);
-        this.paintedZ2Keys.add(key);
-        updated = true;
+          const tileCanvas = buildSemanticTerrainCanvas(mvt, 1024);
+          this.terrainCtx.drawImage(tileCanvas, tx * 1024, ty * 1024);
+          paintZ2BordersTile(this.borderCtx, mvt, 1024, tx * 1024, ty * 1024);
+          this.paintedZ2Keys.add(key);
+          // Re-overlay any already-cached z3 children inside this quadrant
+          for (let cy = ty * 2; cy < ty * 2 + 2; cy++) {
+            for (let cx = tx * 2; cx < tx * 2 + 2; cx++) {
+              this.paintedZ3Keys.delete(`${cx}|${cy}`);
+            }
+          }
+          updated = true;
+        }
       }
     }
+
+    if (this.paintedZ3Keys.size < 64) {
+      for (let ty = 0; ty < 8; ty++) {
+        for (let tx = 0; tx < 8; tx++) {
+          const z2Key = `${tx >> 1}|${ty >> 1}`;
+          if (!this.paintedZ2Keys.has(z2Key)) continue;
+          const key = `${tx}|${ty}`;
+          if (this.paintedZ3Keys.has(key)) continue;
+          const mvt = tileManager.getMvtTileIfReady(3, tx, ty);
+          if (!mvt) continue;
+
+          const tileCanvas = buildSemanticTerrainCanvas(mvt, 512);
+          this.terrainCtx.clearRect(tx * 512, ty * 512, 512, 512);
+          this.terrainCtx.drawImage(tileCanvas, tx * 512, ty * 512);
+          this.borderCtx.clearRect(tx * 512, ty * 512, 512, 512);
+          paintZ2BordersTile(this.borderCtx, mvt, 512, tx * 512, ty * 512);
+          this.paintedZ3Keys.add(key);
+          updated = true;
+        }
+      }
+    }
+
     if (updated) {
       this.terrainTex.needsUpdate = true;
       this.borderTex.needsUpdate = true;
@@ -805,6 +844,7 @@ export class GlobeEarthManager {
   public update(params: {
     visible: boolean;
     opacity?: number;
+    orbitalMix?: number;
     spaceOpacity?: number;
     style: BasemapVariant;
     cameraPos: THREE.Vector3;
@@ -816,6 +856,7 @@ export class GlobeEarthManager {
     tileManager: GpuTileManager;
   }) {
     const alpha = THREE.MathUtils.clamp(params.opacity ?? 1, 0, 1);
+    const orbitalMix = THREE.MathUtils.clamp(params.orbitalMix ?? 1, 0, 1);
     const spaceAlpha = THREE.MathUtils.clamp(params.spaceOpacity ?? alpha, 0, 1);
     this.group.visible = params.visible && alpha > 0.004;
     if (!this.group.visible) return;
@@ -827,6 +868,7 @@ export class GlobeEarthManager {
     const spaceR = Math.max(12_000_000, params.cameraFar * 0.45);
     this.spaceDome.scale.setScalar(spaceR);
 
+    this.spaceDome.visible = spaceAlpha > 0.005;
     this.spaceMat.uniforms.uSunDir.value.copy(params.sunDirWorld);
     this.spaceMat.uniforms.uMoonDir.value.copy(params.moonDirWorld);
     this.spaceMat.uniforms.uMoonPhase.value = params.moonPhase;
@@ -840,9 +882,11 @@ export class GlobeEarthManager {
       this.earthMat.needsUpdate = true;
     }
     this.earthMat.uniforms.uSunDir.value.copy(params.sunDirWorld);
+    this.earthMat.uniforms.uOrbitalMix.value = orbitalMix;
     this.earthMat.uniforms.uOpacity.value = alpha;
+    this.atmoMesh.visible = spaceAlpha > 0.005;
     this.atmoMat.uniforms.uSunDir.value.copy(params.sunDirWorld);
-    this.atmoMat.uniforms.uOpacity.value = spaceAlpha;
+    this.atmoMat.uniforms.uOpacity.value = spaceAlpha * orbitalMix;
   }
 
   public dispose() {

@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Compass,
   History,
+  Luggage,
   LocateFixed,
   Moon,
   Navigation,
@@ -17,12 +18,8 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {type PlaybackState} from './components/BottomOpsDrawer';
-import {CockpitView} from './components/CockpitView';
-import {CreditsAttributionsModal} from './components/CreditsAttributionsModal';
-import {FlightHistoryView} from './components/FlightHistoryView';
-import {FlightPlannerView} from './components/FlightPlannerView';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {
   DEFAULT_PLANE_LABELS,
@@ -32,7 +29,7 @@ import {
 } from './components/RadarMap';
 import {RegionDetailPopout} from './components/RegionDetailPopout';
 import {RightDashboardWindow, type DashboardTab} from './components/RightDashboardWindow';
-import {TaxiAcarsView} from './components/TaxiAcarsView';
+import {TripReminderToasts} from './components/TripReminderToasts';
 import {getEmergencySquawkMeta} from './components/aircraftIcons';
 import {Button} from './components/ui/button';
 import {Input} from './components/ui/input';
@@ -140,6 +137,28 @@ function buildLocalRegion(lat: number, lon: number, label?: string): RegionPrese
   };
 }
 
+// Heavy workspaces are split into their own chunks and only fetched when opened.
+const CockpitView = lazy(() => import('./components/CockpitView').then((m) => ({default: m.CockpitView})));
+const CreditsAttributionsModal = lazy(() =>
+  import('./components/CreditsAttributionsModal').then((m) => ({default: m.CreditsAttributionsModal})),
+);
+const FlightHistoryView = lazy(() =>
+  import('./components/FlightHistoryView').then((m) => ({default: m.FlightHistoryView})),
+);
+const FlightPlannerView = lazy(() =>
+  import('./components/FlightPlannerView').then((m) => ({default: m.FlightPlannerView})),
+);
+const TaxiAcarsView = lazy(() => import('./components/TaxiAcarsView').then((m) => ({default: m.TaxiAcarsView})));
+const TripLogView = lazy(() => import('./components/TripLogView').then((m) => ({default: m.TripLogView})));
+
+function ViewFallback() {
+  return (
+    <div role="status" aria-live="polite" className="py-16 text-center text-xs text-muted-foreground">
+      Loading…
+    </div>
+  );
+}
+
 function detectInitialViewFromUrl(): {view: AppView; historyQuery: string} {
   if (typeof window === 'undefined') return {view: 'radar', historyQuery: ''};
   const host = window.location.hostname.toLowerCase();
@@ -160,16 +179,36 @@ function detectInitialViewFromUrl(): {view: AppView; historyQuery: string} {
   if (hash.startsWith('#/taxi') || viewParam === 'taxi') return {view: 'taxi', historyQuery: ''};
   if (hash.startsWith('#/planner') || viewParam === 'planner') return {view: 'planner', historyQuery: ''};
   if (hash.startsWith('#/cockpit') || viewParam === 'cockpit') return {view: 'cockpit', historyQuery: ''};
+  if (hash.startsWith('#/trips') || viewParam === 'trips') return {view: 'trips', historyQuery: ''};
   return {view: 'radar', historyQuery: ''};
+}
+
+const THEME_STORAGE_KEY = 'skydeck-theme-v1';
+
+function detectInitialTheme(saved: RadarSettings): 'dark' | 'light' {
+  if (saved.basemapStyle === 'maptiler-dark') return 'dark';
+  if (saved.basemapStyle === 'maptiler-light') return 'light';
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === 'dark' || stored === 'light') return stored;
+    if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) return 'dark';
+  } catch {
+    // ignore
+  }
+  return 'light';
 }
 
 export default function App() {
   const isOnline = useOnlineStatus();
   const initialRoute = useMemo(() => detectInitialViewFromUrl(), []);
   const [radarSettings, setRadarSettings] = useState<RadarSettings>(() => loadSavedRadarSettings());
-  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
-    loadSavedRadarSettings().basemapStyle === 'maptiler-dark' ? 'dark' : 'light',
-  );
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    const initial = detectInitialTheme(loadSavedRadarSettings());
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', initial === 'dark');
+    }
+    return initial;
+  });
   const [activeView, setActiveView] = useState<AppView>(initialRoute.view);
   const [historyInitialQuery, setHistoryInitialQuery] = useState<string>(initialRoute.historyQuery);
   const [activeRegion, setActiveRegion] = useState<RegionPreset>(REGION_PRESETS[0]);
@@ -287,6 +326,18 @@ export default function App() {
   } | null>(null);
   const inFlightAirportsKeyRef = useRef<string | null>(null);
   const liveFlightsHydratedRef = useRef(false);
+  const pendingFlightsFetchRef = useRef<{
+    bounds: typeof bounds;
+    region: string;
+    zoom: number;
+  } | null>(null);
+  const lastCoveredRegionRef = useRef<{
+    lamin: number;
+    lomin: number;
+    lamax: number;
+    lomax: number;
+    fetchedAtMs: number;
+  } | null>(null);
 
   useEffect(() => {
     const updateViewport = () => setIsPortraitMobile(detectPortraitMobileViewport());
@@ -313,6 +364,11 @@ export default function App() {
         setTheme('dark');
       } else if (patch.basemapStyle === 'maptiler-light') {
         setTheme('light');
+      } else if (patch.basemapStyle === 'auto') {
+        const prefersDark =
+          typeof window !== 'undefined' &&
+          window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+        setTheme(prefersDark ? 'dark' : 'light');
       }
       if (patch.locateMeEnabled === false) {
         setUserLocation(null);
@@ -335,7 +391,7 @@ export default function App() {
   );
 
   const toggleTheme = useCallback(() => {
-    const next = theme === 'dark' ? 'light' : 'dark';
+    const next: 'dark' | 'light' = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
     updateRadarSettings({basemapStyle: next === 'dark' ? 'maptiler-dark' : 'maptiler-light'});
   }, [theme, updateRadarSettings]);
@@ -343,6 +399,10 @@ export default function App() {
   const resetRadarSettings = useCallback(() => {
     setRadarSettings(DEFAULT_RADAR_SETTINGS);
     setSelectedTrailsEnabled(true);
+    const prefersDark =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    setTheme(prefersDark ? 'dark' : 'light');
   }, []);
 
   const toggleFlightTrails = useCallback(() => {
@@ -370,7 +430,9 @@ export default function App() {
               ? '#/planner'
               : nextView === 'cockpit'
                 ? '#/cockpit'
-                : '';
+                : nextView === 'trips'
+                  ? '#/trips'
+                  : '';
       if (window.location.hash !== targetHash) {
         try {
           window.history.replaceState(null, '', targetHash || window.location.pathname + window.location.search);
@@ -432,7 +494,24 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
   }, [theme]);
+
+  useEffect(() => {
+    if (radarSettings.basemapStyle !== 'auto' || typeof window === 'undefined' || !window.matchMedia) {
+      return;
+    }
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSysChange = (e: MediaQueryListEvent) => {
+      setTheme(e.matches ? 'dark' : 'light');
+    };
+    mq.addEventListener('change', onSysChange);
+    return () => mq.removeEventListener('change', onSysChange);
+  }, [radarSettings.basemapStyle]);
 
   useEffect(() => {
     const id = window.setInterval(
@@ -511,7 +590,7 @@ export default function App() {
       targetBounds = boundsRef.current,
       regionKey = activeRegion.id,
       zoom = latestZoomRef.current,
-      opts?: {forceAbort?: boolean},
+      opts?: {forceAbort?: boolean; bypassFreshContain?: boolean},
     ) => {
       if (!navigator.onLine) {
         const cached = await loadFlightSnapshot(regionKey);
@@ -524,34 +603,39 @@ export default function App() {
         return;
       }
 
-      const reqKey = `${regionKey}|${targetBounds.lamin.toFixed(1)}|${targetBounds.lomin.toFixed(1)}|${targetBounds.lamax.toFixed(1)}|${targetBounds.lomax.toFixed(1)}`;
-      const activeInFlight = inFlightFlightsBoundsRef.current;
-      if (!opts?.forceAbort && inFlightFlightsKeyRef.current) {
-        // Do not self-abort initial or overlapping fetches covering the requested sector!
-        const sameSector =
-          activeInFlight &&
-          activeInFlight.region === regionKey &&
-          Math.abs(activeInFlight.lamin - targetBounds.lamin) < 4 &&
-          Math.abs(activeInFlight.lamax - targetBounds.lamax) < 4 &&
-          Math.abs(activeInFlight.lomin - targetBounds.lomin) < 6 &&
-          Math.abs(activeInFlight.lomax - targetBounds.lomax) < 6;
-        const activeCoversNew =
-          activeInFlight &&
-          activeInFlight.lamin <= targetBounds.lamin + 0.5 &&
-          activeInFlight.lamax >= targetBounds.lamax - 0.5 &&
-          (activeInFlight.lomax - activeInFlight.lomin >= 340 ||
-            (activeInFlight.lomin <= targetBounds.lomin + 0.5 &&
-              activeInFlight.lomax >= targetBounds.lomax - 0.5));
-        if (
-          inFlightFlightsKeyRef.current === reqKey ||
-          (activeCoversNew && zoom < 7) ||
-          (sameSector && !liveFlightsHydratedRef.current)
-        ) {
-          return;
-        }
+      const nowMsPre = Date.now();
+      const lastCov = lastCoveredRegionRef.current;
+      const coveredRecently =
+        !opts?.forceAbort &&
+        !opts?.bypassFreshContain &&
+        lastCov &&
+        nowMsPre - lastCov.fetchedAtMs < 3800 &&
+        flightRegistryRef.current.size > 0 &&
+        lastCov.lamin <= targetBounds.lamin + 0.25 &&
+        lastCov.lamax >= targetBounds.lamax - 0.25 &&
+        (lastCov.lomax - lastCov.lomin >= 335 ||
+          (lastCov.lomin <= targetBounds.lomin + 0.25 && lastCov.lomax >= targetBounds.lomax - 0.25));
+      if (coveredRecently) {
+        return;
       }
 
-      flightsAbortRef.current?.abort();
+      const reqKey = `${regionKey}|${targetBounds.lamin.toFixed(1)}|${targetBounds.lomin.toFixed(1)}|${targetBounds.lamax.toFixed(1)}|${targetBounds.lomax.toFixed(1)}`;
+      const activeInFlight = inFlightFlightsBoundsRef.current;
+      const isRegionSwitch = Boolean(activeInFlight && activeInFlight.region !== regionKey);
+      if (!opts?.forceAbort && !isRegionSwitch && inFlightFlightsKeyRef.current) {
+        // Queue latest bounds instead of aborting in-flight radar updates during rapid zoom/pan
+        pendingFlightsFetchRef.current = {
+          bounds: targetBounds,
+          region: regionKey,
+          zoom,
+        };
+        return;
+      }
+
+      if (opts?.forceAbort || isRegionSwitch) {
+        flightsAbortRef.current?.abort();
+      }
+      pendingFlightsFetchRef.current = null;
       const ac = new AbortController();
       flightsAbortRef.current = ac;
       inFlightFlightsKeyRef.current = reqKey;
@@ -579,6 +663,13 @@ export default function App() {
         if (data.flights.length > 0) {
           liveFlightsHydratedRef.current = true;
           const nowMs = Date.now();
+          lastCoveredRegionRef.current = {
+            lamin: targetBounds.lamin,
+            lomin: targetBounds.lomin,
+            lamax: targetBounds.lamax,
+            lomax: targetBounds.lomax,
+            fetchedAtMs: nowMs,
+          };
           const nowEpochSec = Math.floor(nowMs / 1000);
           const reg = flightRegistryRef.current;
 
@@ -611,14 +702,14 @@ export default function App() {
             reg.set(key, {flight: merged, seenAtMs: nowMs});
           }
 
-          // Prune stale aircraft (> 180s unseen) so dead-reckoning bridges rapid zoom transitions smoothly
+          // Retain registry across 7 minutes so rapid zoom out/in never offloads surrounding planes
           for (const [k, entry] of reg.entries()) {
-            if (nowMs - entry.seenAtMs > 180_000) {
+            if (nowMs - entry.seenAtMs > 420_000) {
               reg.delete(k);
             }
           }
 
-          // Retain all cached aircraft (up to 20,000), prioritizing Selected -> Emergency -> Flagged -> Viewport Airborne/Ground -> Recent Cached
+          // Retain all cached aircraft (up to 24,000), prioritizing Selected -> Emergency -> Flagged -> Viewport Airborne/Ground -> Recent Cached
           const selSnap = selectedIdsRef.current;
           const spansWorldLon = targetBounds.lomax - targetBounds.lomin >= 340;
           const isLonInBounds = (lon: number) => {
@@ -648,7 +739,7 @@ export default function App() {
               if (pa !== pb) return pb - pa;
               return b.seenAtMs - a.seenAtMs;
             })
-            .slice(0, 20000)
+            .slice(0, 24000)
             .map((e) => e.flight);
 
           setRawFlights(mergedList);
@@ -680,6 +771,15 @@ export default function App() {
         }
         fetchingFlightsRef.current = false;
         if (!ac.signal.aborted) setFlightsLoading(false);
+        const queued = pendingFlightsFetchRef.current as {
+          bounds: typeof bounds;
+          region: string;
+          zoom: number;
+        } | null;
+        if (queued && !ac.signal.aborted) {
+          pendingFlightsFetchRef.current = null;
+          void fetchLiveFlights(queued.bounds, queued.region, queued.zoom);
+        }
       }
     },
     [activeRegion.id],
@@ -822,7 +922,9 @@ export default function App() {
     void fetchAirportsInView(activeRegion.bounds, activeRegion.zoom);
     const id = window.setInterval(() => {
       if (fetchingFlightsRef.current) return;
-      void fetchLiveFlights(boundsRef.current, activeRegion.id, latestZoomRef.current);
+      void fetchLiveFlights(boundsRef.current, activeRegion.id, latestZoomRef.current, {
+        bypassFreshContain: true,
+      });
     }, 2500);
     return () => clearInterval(id);
   }, [activeRegion, fetchLiveFlights, fetchAirportsInView]);
@@ -1756,6 +1858,7 @@ export default function App() {
       {/* Full-Screen 3D GeoFS + Cesium + MSFS Environment Cockpit View */}
       {activeView === 'cockpit' && (
         <div className="fixed inset-0 z-[560]">
+          <Suspense fallback={<ViewFallback />}>
           <CockpitView
             flight={selectedFlight}
             flights={flights}
@@ -1764,6 +1867,7 @@ export default function App() {
             onSelectFlight={(f) => handleSelectFlight(f)}
             onBackToRadar={() => navigateView('radar')}
           />
+          </Suspense>
         </div>
       )}
 
@@ -1777,6 +1881,7 @@ export default function App() {
               : 'inset-3 bottom-20 rounded-2xl p-4 sm:p-6'
           }`}
         >
+          <Suspense fallback={<ViewFallback />}>
           {activeView === 'history' && (
             <FlightHistoryView
               liveFlights={flights}
@@ -1851,16 +1956,49 @@ export default function App() {
               />
             </div>
           )}
+
+          {activeView === 'trips' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-3 pb-3 border-b border-border">
+                <div className="font-display text-sm sm:text-base font-semibold text-foreground">
+                  My Trips · Flight Log &amp; Reminders
+                </div>
+                <Button size="sm" variant="outline" onClick={() => navigateView('radar')}>
+                  <X className="w-3.5 h-3.5" />
+                  Back to Map
+                </Button>
+              </div>
+              <TripLogView
+                onTrackFlight={(flightNo) => navigateView('history', flightNo)}
+                onShowOnRadar={() => navigateView('radar')}
+                onFlyToPoint={(lat, lon, zoom = 5.5) => {
+                  setFlyToLocation((prev) => ({
+                    lat,
+                    lon,
+                    zoom,
+                    seq: (prev?.seq ?? 0) + 1,
+                  }));
+                }}
+              />
+            </div>
+          )}
+          </Suspense>
         </section>
       )}
 
-      <CreditsAttributionsModal open={creditsOpen} onClose={() => setCreditsOpen(false)} />
+      <TripReminderToasts onOpenTrips={() => navigateView('trips')} />
+
+      {creditsOpen && (
+        <Suspense fallback={null}>
+          <CreditsAttributionsModal open={creditsOpen} onClose={() => setCreditsOpen(false)} />
+        </Suspense>
+      )}
 
       {/* Streamlined Bottom Navigation Dock (hidden inside Cockpit View which manages its own dock) */}
       {activeView === 'cockpit' ? null : isPortraitMobile ? (
         <nav
           aria-label="SkyDeck mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-[600] h-16 pb-safe bg-card/95 backdrop-blur-md border-t border-border grid grid-cols-6 items-center shadow-2xl"
+          className="fixed bottom-0 left-0 right-0 z-[600] h-16 pb-safe bg-card/95 backdrop-blur-md border-t border-border grid grid-cols-7 items-center shadow-2xl"
         >
           {(
             [
@@ -1924,6 +2062,16 @@ export default function App() {
                   navigateView('planner');
                 },
               },
+              {
+                id: 'trips',
+                label: 'Trips',
+                icon: <Luggage className="w-5 h-5" />,
+                active: activeView === 'trips',
+                onClick: () => {
+                  setRightDashboardOpen(false);
+                  navigateView('trips');
+                },
+              },
             ] as const
           ).map((tab) => (
             <button
@@ -1975,6 +2123,7 @@ export default function App() {
                     {id: 'history', label: 'History'},
                     {id: 'taxi', label: 'Taxi'},
                     {id: 'planner', label: 'Plan'},
+                    {id: 'trips', label: 'Trips'},
                   ] as const
                 ).map((item) => (
                   <button

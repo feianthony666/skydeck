@@ -86,6 +86,14 @@ export async function saveCachedAirportDirectory(airports: AirportMarker[]): Pro
   }
 }
 
+function isCompleteOsmSurface(data: AirfieldSurfaceData): boolean {
+  return (
+    data.source === 'osm-overpass' &&
+    data.taxiways.length > 0 &&
+    ((data.terminals?.length ?? 0) > 0 || data.aprons.length > 0)
+  );
+}
+
 async function loadCachedSurface(icao: string): Promise<AirfieldSurfaceData | null> {
   try {
     const db = await getDb();
@@ -98,13 +106,14 @@ async function loadCachedSurface(icao: string): Promise<AirfieldSurfaceData | nu
     ) {
       return null;
     }
-    const hasOsmGeom =
+    const hasCompleteOsm = isCompleteOsmSurface(row.data);
+    const hasPartialOsm =
       row.data.source === 'osm-overpass' &&
       (row.data.taxiways.length > 0 ||
         row.data.runways.length > 0 ||
         row.data.aprons.length > 0 ||
         (row.data.terminals?.length ?? 0) > 0);
-    const ttl = hasOsmGeom ? 14 * 86400_000 : 60_000;
+    const ttl = hasCompleteOsm ? 14 * 86400_000 : hasPartialOsm ? 300_000 : 60_000;
     if (Date.now() - row.savedAt > ttl) return null;
     return row.data;
   } catch {
@@ -378,38 +387,86 @@ function samplePolylineXZ(
   return {x: pts[0][0], z: pts[0][1], ux: 0, uz: -1};
 }
 
+function sanitizeRingXZ(
+  raw: Array<[number, number]>,
+  minDist: number,
+  wantCCWInShapePlane: boolean,
+): {ptsXZ: Array<[number, number]>; areaAbs: number} | null {
+  const deduped: Array<[number, number]> = [];
+  for (const [x, z] of raw) {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) continue;
+    const prev = deduped[deduped.length - 1];
+    if (!prev || Math.hypot(x - prev[0], z - prev[1]) >= minDist) {
+      deduped.push([x, z]);
+    }
+  }
+  if (deduped.length > 2) {
+    const first = deduped[0];
+    const last = deduped[deduped.length - 1];
+    if (Math.hypot(last[0] - first[0], last[1] - first[1]) < minDist) {
+      deduped.pop();
+    }
+  }
+  if (deduped.length < 3) return null;
+
+  // Strip nearly collinear intermediate vertices to prevent zero-area triangulation spikes
+  const clean: Array<[number, number]> = [];
+  const n = deduped.length;
+  for (let i = 0; i < n; i++) {
+    const a = deduped[(i - 1 + n) % n];
+    const b = deduped[i];
+    const c = deduped[(i + 1) % n];
+    const acLen = Math.hypot(c[0] - a[0], c[1] - a[1]);
+    if (acLen < minDist * 0.25) continue;
+    const cross = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+    if (cross / acLen < minDist * 0.08 && n - clean.length > 3) continue;
+    clean.push(b);
+  }
+  if (clean.length < 3) return null;
+
+  // Signed area in THREE.Shape 2D plane (sx = x, sy = -z): > 0 is CCW, < 0 is CW
+  let signedShapeArea2 = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const a = clean[i];
+    const b = clean[(i + 1) % clean.length];
+    signedShapeArea2 += a[0] * -b[1] - b[0] * -a[1];
+  }
+  const areaAbs = Math.abs(signedShapeArea2) * 0.5;
+  if (!Number.isFinite(areaAbs) || areaAbs < minDist * minDist * 16) return null;
+
+  const isCCW = signedShapeArea2 > 0;
+  const ptsXZ = isCCW === wantCCWInShapePlane ? clean : [...clean].reverse();
+  return {ptsXZ, areaAbs};
+}
+
 function buildShapeFromLatLon(
   outer: Array<[number, number]>,
   holes: Array<Array<[number, number]>> | undefined,
   anchorMx: number,
   anchorMy: number,
+  mercScale: number,
 ): {shape: THREE.Shape; outerXZ: Array<[number, number]>; areaAbs: number} | null {
   if (outer.length < 3) return null;
+  const minDist = Math.max(0.35, 0.45 * mercScale);
+  const rawOuterXZ = outer.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
+  const cleanOuter = sanitizeRingXZ(rawOuterXZ, minDist, true);
+  if (!cleanOuter) return null;
+
   const shape = new THREE.Shape();
-  const outerXZ: Array<[number, number]> = [];
-  outer.forEach(([lat, lon], idx) => {
-    const [x, z] = latLonToLocalXZ(lat, lon, anchorMx, anchorMy);
-    outerXZ.push([x, z]);
+  cleanOuter.ptsXZ.forEach(([x, z], idx) => {
     if (idx === 0) shape.moveTo(x, -z);
     else shape.lineTo(x, -z);
   });
   shape.closePath();
 
-  let signedArea = 0;
-  for (let i = 0; i < outerXZ.length; i++) {
-    const a = outerXZ[i];
-    const b = outerXZ[(i + 1) % outerXZ.length];
-    signedArea += a[0] * b[1] - b[0] * a[1];
-  }
-  const areaAbs = Math.abs(signedArea) * 0.5;
-  if (areaAbs < 1.0) return null;
-
   if (holes && holes.length > 0) {
     for (const hole of holes) {
       if (hole.length < 3) continue;
+      const rawHoleXZ = hole.map(([lat, lon]) => latLonToLocalXZ(lat, lon, anchorMx, anchorMy));
+      const cleanHole = sanitizeRingXZ(rawHoleXZ, minDist, false);
+      if (!cleanHole) continue;
       const path = new THREE.Path();
-      hole.forEach(([lat, lon], idx) => {
-        const [x, z] = latLonToLocalXZ(lat, lon, anchorMx, anchorMy);
+      cleanHole.ptsXZ.forEach(([x, z], idx) => {
         if (idx === 0) path.moveTo(x, -z);
         else path.lineTo(x, -z);
       });
@@ -417,7 +474,7 @@ function buildShapeFromLatLon(
       shape.holes.push(path);
     }
   }
-  return {shape, outerXZ, areaAbs};
+  return {shape, outerXZ: cleanOuter.ptsXZ, areaAbs: cleanOuter.areaAbs};
 }
 
 function appendRectXZ(
@@ -663,17 +720,27 @@ export function buildGpuAirfieldGroup(
   for (const poly of surface.aprons) {
     if (poly.length < 3) continue;
     const holes = apronHoleMap.get(`${poly[0][0].toFixed(5)},${poly[0][1].toFixed(5)}`);
-    const built = buildShapeFromLatLon(poly, holes, anchorMx, anchorMy);
+    const built = buildShapeFromLatLon(poly, holes, anchorMx, anchorMy, mercScale);
     if (!built) continue;
-    const sGeo = new THREE.ShapeGeometry(built.shape);
-    sGeo.rotateX(-Math.PI / 2);
-    const nonIdx = sGeo.index ? sGeo.toNonIndexed() : sGeo;
-    const pos = nonIdx.getAttribute('position');
-    for (let i = 0; i < pos.count; i++) {
-      apronVerts.push(pos.getX(i), 0, pos.getZ(i));
+    try {
+      const sGeo = new THREE.ShapeGeometry(built.shape);
+      sGeo.rotateX(-Math.PI / 2);
+      const nonIdx = sGeo.index ? sGeo.toNonIndexed() : sGeo;
+      const pos = nonIdx.getAttribute('position');
+      if (pos && pos.count >= 3) {
+        for (let i = 0; i < pos.count; i++) {
+          const vx = pos.getX(i);
+          const vz = pos.getZ(i);
+          if (Number.isFinite(vx) && Number.isFinite(vz)) {
+            apronVerts.push(vx, 0, vz);
+          }
+        }
+      }
+      if (nonIdx !== sGeo) nonIdx.dispose();
+      sGeo.dispose();
+    } catch {
+      continue;
     }
-    if (nonIdx !== sGeo) nonIdx.dispose();
-    sGeo.dispose();
 
     for (let i = 0; i < built.outerXZ.length; i++) {
       const a = built.outerXZ[i];
@@ -838,21 +905,40 @@ export function buildGpuAirfieldGroup(
 
   // 3. Terminals & Concourses: crisp hole-aware flat 2D footprints + 3D extruded concourses, glazing & ATC tower
   let firstTermPt: [number, number] | null = null;
+  let hasPassengerTerminal = false;
+  let totalTerminalAreaM2 = 0;
   for (const term of surface.terminals ?? []) {
-    const built = buildShapeFromLatLon(term.coords, term.holes, anchorMx, anchorMy);
+    const built = buildShapeFromLatLon(term.coords, term.holes, anchorMx, anchorMy, mercScale);
     if (!built) continue;
     if (!firstTermPt) firstTermPt = built.outerXZ[0];
 
-    // Flat 2D Terminal Footprint (with interior courtyard holes preserved)
-    const flatGeo = new THREE.ShapeGeometry(built.shape);
-    flatGeo.rotateX(-Math.PI / 2);
-    const flatNonIdx = flatGeo.index ? flatGeo.toNonIndexed() : flatGeo;
-    const fPos = flatNonIdx.getAttribute('position');
-    for (let i = 0; i < fPos.count; i++) {
-      termFlatVerts.push(fPos.getX(i), 0, fPos.getZ(i));
+    const isHangar = term.buildingKind === 'hangar';
+    const areaM2 = built.areaAbs / Math.max(0.05, mercScale * mercScale);
+    totalTerminalAreaM2 += areaM2;
+    if (!isHangar && areaM2 >= 650) {
+      hasPassengerTerminal = true;
     }
-    if (flatNonIdx !== flatGeo) flatNonIdx.dispose();
-    flatGeo.dispose();
+
+    // Flat 2D Terminal Footprint (with interior courtyard holes preserved)
+    try {
+      const flatGeo = new THREE.ShapeGeometry(built.shape);
+      flatGeo.rotateX(-Math.PI / 2);
+      const flatNonIdx = flatGeo.index ? flatGeo.toNonIndexed() : flatGeo;
+      const fPos = flatNonIdx.getAttribute('position');
+      if (fPos && fPos.count >= 3) {
+        for (let i = 0; i < fPos.count; i++) {
+          const fx = fPos.getX(i);
+          const fz = fPos.getZ(i);
+          if (Number.isFinite(fx) && Number.isFinite(fz)) {
+            termFlatVerts.push(fx, 0, fz);
+          }
+        }
+      }
+      if (flatNonIdx !== flatGeo) flatNonIdx.dispose();
+      flatGeo.dispose();
+    } catch {
+      // ignore invalid flat footprint triangulation
+    }
 
     for (let i = 0; i < built.outerXZ.length; i++) {
       const a = built.outerXZ[i];
@@ -869,17 +955,57 @@ export function buildGpuAirfieldGroup(
     }
 
     // 3D Extruded Terminal / Concourse / Hangar Building (height scaled by building kind)
-    const isHangar = term.buildingKind === 'hangar';
     const heightM = isHangar ? 10.2 : term.buildingKind === 'concourse' ? 14.2 : 17.0;
-    const ext = new THREE.ExtrudeGeometry(built.shape, {depth: heightM * mercScale, bevelEnabled: false});
-    ext.rotateX(-Math.PI / 2);
-    const nonIdx = ext.index ? ext.toNonIndexed() : ext;
-    const pos = nonIdx.getAttribute('position');
-    for (let i = 0; i < pos.count; i++) {
-      terminal3DVerts.push(pos.getX(i), pos.getY(i) + 0.15, pos.getZ(i));
+    try {
+      const ext = new THREE.ExtrudeGeometry(built.shape, {
+        depth: heightM * mercScale,
+        bevelEnabled: false,
+      });
+      ext.rotateX(-Math.PI / 2);
+      const nonIdx = ext.index ? ext.toNonIndexed() : ext;
+      const pos = nonIdx.getAttribute('position');
+      if (pos && pos.count >= 3) {
+        for (let i = 0; i < pos.count; i++) {
+          const px = pos.getX(i);
+          const py = pos.getY(i) + 0.15;
+          const pz = pos.getZ(i);
+          if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+            terminal3DVerts.push(px, py, pz);
+          }
+        }
+      }
+      if (nonIdx !== ext) nonIdx.dispose();
+      ext.dispose();
+    } catch {
+      // Fallback rectangular footprint extrusion when OSM polygon self-intersects
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of built.outerXZ) {
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minZ) minZ = p[1];
+        if (p[1] > maxZ) maxZ = p[1];
+      }
+      if (Number.isFinite(minX) && maxX - minX > 4 * mercScale && maxZ - minZ > 4 * mercScale) {
+        appendOrientedBox3D(
+          (minX + maxX) * 0.5,
+          (minZ + maxZ) * 0.5,
+          1,
+          0,
+          0,
+          1,
+          (maxX - minX) * 0.46,
+          (maxZ - minZ) * 0.46,
+          0.15,
+          heightM * mercScale,
+          terminal3DVerts,
+          terminal3DEdgeSegs,
+          false,
+        );
+      }
     }
-    if (nonIdx !== ext) nonIdx.dispose();
-    ext.dispose();
 
     for (let i = 0; i < built.outerXZ.length; i++) {
       const a = built.outerXZ[i];
@@ -953,7 +1079,7 @@ export function buildGpuAirfieldGroup(
     });
   }
 
-  // Procedural Runway-Safe Terminal Complex when OSM lacks terminal building polygons
+  // Procedural Runway-Safe Terminal Complex when OSM lacks a full passenger terminal (e.g. empty or hangars-only)
   let proceduralAirsideRef: {
     cx: number;
     cz: number;
@@ -963,7 +1089,15 @@ export function buildGpuAirfieldGroup(
     airZ: number;
   } | null = null;
 
-  if (terminalContours.length === 0) {
+  const isNearExistingBuilding = (px: number, pz: number, clearM = 75): boolean => {
+    const clear = clearM * mercScale;
+    for (const tc of terminalContours) {
+      if (Math.hypot(tc.centerXZ[0] - px, tc.centerXZ[1] - pz) < clear) return true;
+    }
+    return false;
+  };
+
+  if ((!hasPassengerTerminal || totalTerminalAreaM2 < 750) && runwayXZList.length > 0) {
     // Choose longest runway as alignment axis
     let bestRwy = runwayXZList[0] ?? null;
     let bestRwyLen = 0;
@@ -996,7 +1130,7 @@ export function buildGpuAirfieldGroup(
     const rx = -uz;
     const rz = ux;
 
-    // Pick closest runway-clear candidate beside the primary runway
+    // Pick closest runway-clear candidate beside the primary runway (avoiding existing OSM hangars too)
     type CandidateSlot = {cx: number; cz: number; sgn: number; score: number};
     const chosen: {best: CandidateSlot | null} = {best: null};
     const alongOffsetsM = [0, -180, 180, -340, 340];
@@ -1006,8 +1140,7 @@ export function buildGpuAirfieldGroup(
         for (const sgn of [-1, 1]) {
           const cx = rMidX + ux * (aOff * mercScale) + rx * (sgn * pOff * mercScale);
           const cz = rMidZ + uz * (aOff * mercScale) + rz * (sgn * pOff * mercScale);
-          const safeCenter = !isInsideAnyRunway(cx, cz, 85);
-          if (!safeCenter) continue;
+          if (isInsideAnyRunway(cx, cz, 85) || isNearExistingBuilding(cx, cz, 75)) continue;
           const safeFootprint =
             !isInsideAnyRunway(cx - ux * 95 * mercScale - rx * 28 * mercScale, cz - uz * 95 * mercScale - rz * 28 * mercScale, 40) &&
             !isInsideAnyRunway(cx + ux * 95 * mercScale - rx * 28 * mercScale, cz + uz * 95 * mercScale - rz * 28 * mercScale, 40) &&
@@ -1234,7 +1367,61 @@ export function buildGpuAirfieldGroup(
   disposables.push(shaftGeo, shaftMat, cabGeo, cabMat, capGeo, capMat, beaconGeo, beaconMat, asrMastGeo, asrDishGeo, asrDishMat);
 
   // 4. Merged Seamless Flightdeck Taxiways + Taxilanes (Round Joint Caps + Bold Opaque Borders!)
-  const mergedTwys = mergeTaxiwaySegments(surface.taxiways);
+  let rawTaxiways = surface.taxiways;
+  if (rawTaxiways.length === 0 && runwayXZList.length > 0) {
+    // Synthesize parallel & exit taxiways for catalog-only / partial airfields so they render complete
+    const priRwy = runwayXZList[0];
+    const pA = priRwy.pts[0];
+    const pB = priRwy.pts[priRwy.pts.length - 1];
+    const dx = pB[0] - pA[0];
+    const dz = pB[1] - pA[1];
+    const len = Math.hypot(dx, dz) || 1;
+    const ux = dx / len;
+    const uz = dz / len;
+    const rx = -uz;
+    const rz = ux;
+    const rMidX = (pA[0] + pB[0]) * 0.5;
+    const rMidZ = (pA[1] + pB[1]) * 0.5;
+    const refAnchor = proceduralAirsideRef
+      ? ([proceduralAirsideRef.cx, proceduralAirsideRef.cz] as [number, number])
+      : firstTermPt ?? [rMidX + rx * (140 * mercScale), rMidZ + rz * (140 * mercScale)];
+    const sideDot = (refAnchor[0] - rMidX) * rx + (refAnchor[1] - rMidZ) * rz;
+    const sgn = sideDot >= 0 ? 1 : -1;
+    const paraOff = priRwy.halfW + 96 * mercScale;
+    const toLatLon = (x: number, z: number): [number, number] => [
+      myToLat(anchorMy + z / MERCATOR_WORLD_M),
+      mxToLon(anchorMx + x / MERCATOR_WORLD_M),
+    ];
+    const synthList: TaxiwaySegment[] = [
+      {
+        id: 'gpu-para-a',
+        kind: 'taxiway',
+        ref: 'A',
+        widthM: 22,
+        coords: [
+          toLatLon(pA[0] + rx * (sgn * paraOff), pA[1] + rz * (sgn * paraOff)),
+          toLatLon(pB[0] + rx * (sgn * paraOff), pB[1] + rz * (sgn * paraOff)),
+        ],
+      },
+    ];
+    for (const [idx, frac] of [0.06, 0.34, 0.66, 0.94].entries()) {
+      const cx = pA[0] + dx * frac;
+      const cz = pA[1] + dz * frac;
+      const ex = cx + rx * (sgn * paraOff);
+      const ez = cz + rz * (sgn * paraOff);
+      if (isInsideAnyRunway(ex, ez, 24)) continue;
+      synthList.push({
+        id: `gpu-exit-${idx}`,
+        kind: 'taxiway',
+        ref: `A${idx + 1}`,
+        widthM: 20,
+        coords: [toLatLon(cx, cz), toLatLon(ex, ez)],
+      });
+    }
+    rawTaxiways = synthList;
+  }
+
+  const mergedTwys = mergeTaxiwaySegments(rawTaxiways);
   const placedTwyLabels: Array<{ref: string; x: number; z: number}> = [];
 
   for (const twy of mergedTwys) {
@@ -2486,7 +2673,7 @@ export class PersistentAirfieldStore {
           runways: applyDisplacedThresholds(key, idbHit.runways),
         });
         this.onUpdated();
-        if (idbHit.source === 'osm-overpass') {
+        if (isCompleteOsmSurface(idbHit) || (!detail && idbHit.source === 'osm-overpass')) {
           return;
         }
       }
@@ -2519,7 +2706,11 @@ export class PersistentAirfieldStore {
         this.memCache.set(key, cleanData);
         if (cleanData.source === 'osm-overpass') {
           await saveCachedSurface(key, cleanData);
-          this.retryAfter.delete(key);
+          if (isCompleteOsmSurface(cleanData)) {
+            this.retryAfter.delete(key);
+          } else {
+            this.retryAfter.set(key, Date.now() + 90_000);
+          }
         } else {
           this.retryAfter.set(key, Date.now() + 14_000);
         }
@@ -2545,7 +2736,9 @@ export class PersistentAirfieldStore {
     const key = (icao || iata).toUpperCase();
     if (!key) return;
     const existing = this.memCache.get(key);
-    if (existing && existing.source === 'osm-overpass') return;
+    if (existing && (isCompleteOsmSurface(existing) || (!detail && existing.source === 'osm-overpass'))) {
+      return;
+    }
     const cooldown = this.retryAfter.get(key) ?? 0;
     if (Date.now() < cooldown) return;
     if (this.inFlight.has(key)) return;

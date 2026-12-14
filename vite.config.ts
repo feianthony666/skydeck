@@ -7,13 +7,16 @@ import {viteSingleFile} from 'vite-plugin-singlefile';
 
 export default defineConfig(() => {
   const rootDir = import.meta.dirname;
+  // Default build is code-split (fast first paint, long-lived caching).
+  // Set SINGLEFILE=1 (npm run build:single) for one self-contained index.html.
+  const singleFile = process.env.SINGLEFILE === '1';
 
   return {
     base: './',
     plugins: [
       react(),
       tailwindcss(),
-      viteSingleFile(),
+      ...(singleFile ? [viteSingleFile()] : []),
       {
         name: 'skydeck-vite-entry-swap',
         transformIndexHtml: {
@@ -52,20 +55,34 @@ export default defineConfig(() => {
             const distDir = path.resolve(rootDir, 'dist');
             if (fs.existsSync(distDir)) {
               fs.writeFileSync(path.join(distDir, '.nojekyll'), '');
+              // Design-time screenshots in public/assets/aistudio are not referenced by the app.
+              fs.rmSync(path.join(distDir, 'assets', 'aistudio'), {recursive: true, force: true});
             }
           },
         },
       },
     ],
-    build: {
-      assetsInlineLimit: 100000000,
-      cssCodeSplit: false,
-      rollupOptions: {
-        output: {
-          inlineDynamicImports: true,
+    build: singleFile
+      ? {
+          assetsInlineLimit: 100000000,
+          cssCodeSplit: false,
+          rollupOptions: {output: {inlineDynamicImports: true}},
+        }
+      : {
+          target: 'es2022',
+          chunkSizeWarningLimit: 900,
+          rollupOptions: {
+            output: {
+              manualChunks(id: string) {
+                if (!id.includes('node_modules')) return undefined;
+                if (/node_modules\/(three)\//.test(id)) return 'vendor-three';
+                if (/node_modules\/(leaflet)\//.test(id)) return 'vendor-leaflet';
+                if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor-react';
+                return undefined;
+              },
+            },
+          },
         },
-      },
-    },
     resolve: {
       alias: {
         '@': path.resolve(rootDir, '.'),

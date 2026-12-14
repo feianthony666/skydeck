@@ -16,3 +16,25 @@
   from = "/*"
   to = "/index.html"
   status = 200
+
+# Hashed build output never changes: cache for a year.
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+# Large data packs: revalidate daily-ish, serve stale while refreshing.
+[[headers]]
+  for = "/data/*"
+  [headers.values]
+    Cache-Control = "public, max-age=86400, stale-while-revalidate=604800"
+
+[[headers]]
+  for = "/packs/*"
+  [headers.values]
+    Cache-Control = "public, max-age=86400, stale-while-revalidate=604800"
+
+[[headers]]
+  for = "/flights/*"
+  [headers.values]
+    Cache-Control = "public, max-age=300"

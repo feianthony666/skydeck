@@ -85,6 +85,7 @@ const FR24_MOBILE_UA = 'FlightradarFree/2024090501 CFNetwork/1496.0.7 Darwin/23.
 
 // Short-TTL in-memory caches to protect upstream public endpoints
 const flightsCache = new Map<string, {ts: number; data: FlightsResponse}>();
+const flightsInFlight = new Map<string, Promise<FlightsResponse>>();
 const weatherCache = new Map<string, {ts: number; data: AirportWeather[]}>();
 let hazardsCache: {ts: number; sigmets: SigmetHazard[]; tfrs: TfrRegion[]; rainviewer: RainViewerMeta | null} | null = null;
 let tfrsCache: {ts: number; items: TfrRegion[]} | null = null;
@@ -1938,147 +1939,225 @@ export function createApiRouter(): express.Router {
     const zoom = Number(req.query.zoom ?? 6.0);
     const includeTrails = !Number.isFinite(zoom) || zoom >= 5.0;
 
+    const nowMs = Date.now();
     const key = `${lamin.toFixed(1)},${lomin.toFixed(1)},${lamax.toFixed(1)},${lomax.toFixed(1)},${includeTrails ? 1 : 0}`;
     const cached = flightsCache.get(key);
-    if (cached && Date.now() - cached.ts < 2000) {
+    if (cached && nowMs - cached.ts < 2500 && cached.data.flights.length > 0) {
       res.json({...cached.data, fromServerCache: true});
       return;
     }
 
-    const isGlobal = lamax - lamin >= 150 && lomax - lomin >= 320;
-    const centerLat = (lamin + lamax) / 2;
-    const centerLon = (lomin + lomax) / 2;
-    const latSpanNm = Math.abs(lamax - lamin) * 60;
-    const lonSpanNm = Math.abs(lomax - lomin) * 60 * Math.cos((centerLat * Math.PI) / 180);
-    const radiusNm = Math.min(250, Math.max(40, Math.hypot(latSpanNm, lonSpanNm) / 2));
-
-    const emptyProvider = (provider: string, note = 'Slow/Skipped') => ({
-      flights: [] as LiveFlight[],
-      status: {provider, ok: false, count: 0, latencyMs: 3400, note} as ProviderStatus,
-    });
-
-    const raceSoft = <T,>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
-      Promise.race([
-        p,
-        new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
-      ]);
-
-    const softMs = isGlobal ? 3800 : 3400;
-    const [fr24Res, adsbRes, adsbMilRes, adsbLaddRes, adsbFiRes, openSkyRes, airNavRes, variFlightRes] = await Promise.all([
-      raceSoft(fetchFr24Web(lamin, lomin, lamax, lomax), 4400, emptyProvider('fr24-web', 'Timeout')),
-      raceSoft(fetchAdsbLol(centerLat, centerLon, radiusNm, isGlobal), softMs, emptyProvider('adsb.lol')),
-      raceSoft(fetchAdsbMil(lamin, lomin, lamax, lomax), softMs, emptyProvider('adsb.lol-mil')),
-      raceSoft(fetchAdsbLadd(lamin, lomin, lamax, lomax), softMs, emptyProvider('adsb.lol-ladd')),
-      raceSoft(fetchAdsbFi(centerLat, centerLon, radiusNm, isGlobal), softMs, emptyProvider('adsb.fi')),
-      raceSoft(fetchOpenSky(lamin, lomin, lamax, lomax), softMs, emptyProvider('opensky')),
-      raceSoft(fetchAirNavWeb(lamin, lomin, lamax, lomax), 1400, emptyProvider('airnav-web')),
-      raceSoft(fetchVariFlightWeb(lamin, lomin, lamax, lomax), 1400, emptyProvider('variflight-web')),
-    ]);
-
-    const mergedMap = new Map<string, LiveFlight>();
-    const absorbFlight = (f: LiveFlight, enrichOnly = false) => {
-      const dedupeKey = f.icao24 || f.callsign;
-      const existing = mergedMap.get(dedupeKey);
-      if (!existing) {
-        if (!enrichOnly) mergedMap.set(dedupeKey, f);
-        return;
-      }
-      if (!existing.origin && f.origin) existing.origin = f.origin;
-      if (!existing.destination && f.destination) existing.destination = f.destination;
-      if (!existing.squawk && f.squawk) existing.squawk = f.squawk;
-      if (!existing.airlineIcao && f.airlineIcao) existing.airlineIcao = f.airlineIcao;
-      if (!existing.flightNumber && f.flightNumber) existing.flightNumber = f.flightNumber;
-      if ((!existing.aircraftType || existing.aircraftType === 'A320') && f.aircraftType) {
-        existing.aircraftType = f.aircraftType;
-      }
-      if (!existing.registration && f.registration) existing.registration = f.registration;
-      if (!existing.fr24Id && f.fr24Id) existing.fr24Id = f.fr24Id;
-      if (f.dbFlags) existing.dbFlags = (existing.dbFlags ?? 0) | f.dbFlags;
-      if (f.isLadd) existing.isLadd = true;
-      if (f.isMilitary) existing.isMilitary = true;
-      if (f.isPia) existing.isPia = true;
-      if (!existing.ownerOperator && f.ownerOperator) existing.ownerOperator = f.ownerOperator;
-    };
-
-    // 1. Primary live radar sources (FR24 + regional adapters) + LADD / MIL feeders
-    for (const list of [
-      variFlightRes.flights,
-      airNavRes.flights,
-      fr24Res.flights,
-      adsbLaddRes.flights,
-      adsbMilRes.flights,
-    ]) {
-      for (const f of list) absorbFlight(f, false);
-    }
-
-    // 2. General ADS-B / OpenSky: keep flagged LADD / MIL / PIA / Emergency targets;
-    //    unflagged general ADS-B only enriches existing FR24 flights (or acts as backup if FR24 is empty).
-    const fr24HasCoverage = fr24Res.flights.length > 0;
-    for (const list of [adsbRes.flights, adsbFiRes.flights, openSkyRes.flights]) {
-      for (const f of list) {
-        const allowStandalone = !fr24HasCoverage || isFlaggedOrEmergency(f);
-        absorbFlight(f, !allowStandalone);
-      }
-    }
-
-    const nowEpochSec = Math.floor(Date.now() / 1000);
-    const flights = Array.from(mergedMap.values())
-      .filter(
-        (f) =>
-          f.lat >= lamin - 1.5 &&
-          f.lat <= lamax + 1.5 &&
-          f.lon >= lomin - 1.5 &&
-          f.lon <= lomax + 1.5 &&
-          (f.lastContactEpoch <= 0 || nowEpochSec - f.lastContactEpoch <= 900),
-      )
-      .sort((a, b) => {
-        const aEmerg = a.squawk === '7700' || a.squawk === '7600' || a.squawk === '7500' ? 1 : 0;
-        const bEmerg = b.squawk === '7700' || b.squawk === '7600' || b.squawk === '7500' ? 1 : 0;
-        if (aEmerg !== bEmerg) return bEmerg - aEmerg;
-        const aFlag = (a.isLadd ? 2 : 0) + (a.isMilitary ? 1 : 0) + (a.isPia ? 1 : 0);
-        const bFlag = (b.isLadd ? 2 : 0) + (b.isMilitary ? 1 : 0) + (b.isPia ? 1 : 0);
-        if (aFlag !== bFlag) return bFlag - aFlag;
-        if (a.onGround !== b.onGround) return a.onGround ? 1 : -1;
-        return 0;
-      })
-      .slice(0, 50000);
-
-    for (const f of flights) {
-      recordFlightBreadcrumb(f);
-      if (includeTrails || isFlaggedOrEmergency(f)) {
-        const history = flightTrailHistory.get(f.icao24 || f.id);
-        if (history && history.length > 1) {
-          f.trail = history.slice(-40);
+    // Spatial bbox containment hit: when zooming in/out rapidly, slice from any fresh superset snapshot (< 6s)
+    const reqIsFullWorld = lomax - lomin >= 335;
+    let spatialHit: {ts: number; data: FlightsResponse} | null = null;
+    for (const entry of flightsCache.values()) {
+      if (nowMs - entry.ts > 6000 || entry.data.flights.length === 0) continue;
+      const b = entry.data.bounds;
+      if (!b) continue;
+      const bFullWorld = b.lomax - b.lomin >= 320;
+      const latOk = b.lamin <= lamin + 0.5 && b.lamax >= lamax - 0.5;
+      const lonOk = bFullWorld || (!reqIsFullWorld && b.lomin <= lomin + 0.5 && b.lomax >= lomax - 0.5);
+      if (latOk && lonOk) {
+        if (!spatialHit || entry.ts > spatialHit.ts) {
+          spatialHit = entry;
         }
       }
     }
-
-    const providers: ProviderStatus[] = [
-      fr24Res.status,
-      adsbLaddRes.status,
-      adsbMilRes.status,
-      adsbFiRes.status,
-      adsbRes.status,
-      variFlightRes.status,
-      airNavRes.status,
-      openSkyRes.status,
-    ];
-
-    const payload: FlightsResponse = {
-      flights,
-      providers,
-      fetchedAt: Date.now(),
-      bounds: {lamin, lomin, lamax, lomax},
-    };
-
-    if (flights.length > 0) {
-      flightsCache.set(key, {ts: Date.now(), data: payload});
-    } else if (cached) {
-      res.json({...cached.data, providers, fromServerCache: true});
-      return;
+    if (spatialHit) {
+      const sliced = spatialHit.data.flights.filter((f) => {
+        if (f.lat < lamin - 1.5 || f.lat > lamax + 1.5) return false;
+        if (reqIsFullWorld) return true;
+        for (const shift of [-360, 0, 360]) {
+          const lon = f.lon + shift;
+          if (lon >= lomin - 1.5 && lon <= lomax + 1.5) return true;
+        }
+        return false;
+      });
+      if (sliced.length > 0) {
+        if (includeTrails) {
+          for (const f of sliced) {
+            if (!f.trail || f.trail.length < 2) {
+              const history = flightTrailHistory.get(f.icao24 || f.id);
+              if (history && history.length > 1) {
+                f.trail = history.slice(-40);
+              }
+            }
+          }
+        }
+        res.json({
+          flights: sliced.slice(0, 50000),
+          providers: spatialHit.data.providers,
+          fetchedAt: spatialHit.data.fetchedAt,
+          bounds: {lamin, lomin, lamax, lomax},
+          fromServerCache: true,
+        });
+        return;
+      }
     }
 
-    res.json(payload);
+    const existingJob = flightsInFlight.get(key);
+    if (existingJob) {
+      try {
+        res.json(await existingJob);
+        return;
+      } catch {
+        // fall through to fresh fetch
+      }
+    }
+
+    const jobPromise = (async (): Promise<FlightsResponse> => {
+      const isGlobal = lamax - lamin >= 150 && lomax - lomin >= 320;
+      const centerLat = (lamin + lamax) / 2;
+      const centerLon = (lomin + lomax) / 2;
+      const latSpanNm = Math.abs(lamax - lamin) * 60;
+      const lonSpanNm = Math.abs(lomax - lomin) * 60 * Math.cos((centerLat * Math.PI) / 180);
+      const radiusNm = Math.min(250, Math.max(40, Math.hypot(latSpanNm, lonSpanNm) / 2));
+
+      const emptyProvider = (provider: string, note = 'Slow/Skipped') => ({
+        flights: [] as LiveFlight[],
+        status: {provider, ok: false, count: 0, latencyMs: 3400, note} as ProviderStatus,
+      });
+
+      const raceSoft = <T,>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([
+          p,
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+        ]);
+
+      const softMs = isGlobal ? 3800 : 3400;
+      const [fr24Res, adsbRes, adsbMilRes, adsbLaddRes, adsbFiRes, openSkyRes, airNavRes, variFlightRes] = await Promise.all([
+        raceSoft(fetchFr24Web(lamin, lomin, lamax, lomax), 4400, emptyProvider('fr24-web', 'Timeout')),
+        raceSoft(fetchAdsbLol(centerLat, centerLon, radiusNm, isGlobal), softMs, emptyProvider('adsb.lol')),
+        raceSoft(fetchAdsbMil(lamin, lomin, lamax, lomax), softMs, emptyProvider('adsb.lol-mil')),
+        raceSoft(fetchAdsbLadd(lamin, lomin, lamax, lomax), softMs, emptyProvider('adsb.lol-ladd')),
+        raceSoft(fetchAdsbFi(centerLat, centerLon, radiusNm, isGlobal), softMs, emptyProvider('adsb.fi')),
+        raceSoft(fetchOpenSky(lamin, lomin, lamax, lomax), softMs, emptyProvider('opensky')),
+        raceSoft(fetchAirNavWeb(lamin, lomin, lamax, lomax), 1400, emptyProvider('airnav-web')),
+        raceSoft(fetchVariFlightWeb(lamin, lomin, lamax, lomax), 1400, emptyProvider('variflight-web')),
+      ]);
+
+      const mergedMap = new Map<string, LiveFlight>();
+      const absorbFlight = (f: LiveFlight, enrichOnly = false) => {
+        const dedupeKey = f.icao24 || f.callsign;
+        const existing = mergedMap.get(dedupeKey);
+        if (!existing) {
+          if (!enrichOnly) mergedMap.set(dedupeKey, f);
+          return;
+        }
+        if (!existing.origin && f.origin) existing.origin = f.origin;
+        if (!existing.destination && f.destination) existing.destination = f.destination;
+        if (!existing.squawk && f.squawk) existing.squawk = f.squawk;
+        if (!existing.airlineIcao && f.airlineIcao) existing.airlineIcao = f.airlineIcao;
+        if (!existing.flightNumber && f.flightNumber) existing.flightNumber = f.flightNumber;
+        if ((!existing.aircraftType || existing.aircraftType === 'A320') && f.aircraftType) {
+          existing.aircraftType = f.aircraftType;
+        }
+        if (!existing.registration && f.registration) existing.registration = f.registration;
+        if (!existing.fr24Id && f.fr24Id) existing.fr24Id = f.fr24Id;
+        if (f.dbFlags) existing.dbFlags = (existing.dbFlags ?? 0) | f.dbFlags;
+        if (f.isLadd) existing.isLadd = true;
+        if (f.isMilitary) existing.isMilitary = true;
+        if (f.isPia) existing.isPia = true;
+        if (!existing.ownerOperator && f.ownerOperator) existing.ownerOperator = f.ownerOperator;
+      };
+
+      // 1. Primary live radar sources (FR24 + regional adapters) + LADD / MIL feeders
+      for (const list of [
+        variFlightRes.flights,
+        airNavRes.flights,
+        fr24Res.flights,
+        adsbLaddRes.flights,
+        adsbMilRes.flights,
+      ]) {
+        for (const f of list) absorbFlight(f, false);
+      }
+
+      // 2. General ADS-B / OpenSky: keep flagged LADD / MIL / PIA / Emergency targets;
+      //    unflagged general ADS-B only enriches existing FR24 flights (or acts as backup if FR24 is empty).
+      const fr24HasCoverage = fr24Res.flights.length > 0;
+      for (const list of [adsbRes.flights, adsbFiRes.flights, openSkyRes.flights]) {
+        for (const f of list) {
+          const allowStandalone = !fr24HasCoverage || isFlaggedOrEmergency(f);
+          absorbFlight(f, !allowStandalone);
+        }
+      }
+
+      const nowEpochSec = Math.floor(Date.now() / 1000);
+      const flights = Array.from(mergedMap.values())
+        .filter((f) => {
+          if (f.lat < lamin - 1.5 || f.lat > lamax + 1.5) return false;
+          if (f.lastContactEpoch > 0 && nowEpochSec - f.lastContactEpoch > 900) return false;
+          if (reqIsFullWorld) return true;
+          for (const shift of [-360, 0, 360]) {
+            const lon = f.lon + shift;
+            if (lon >= lomin - 1.5 && lon <= lomax + 1.5) return true;
+          }
+          return false;
+        })
+        .sort((a, b) => {
+          const aEmerg = a.squawk === '7700' || a.squawk === '7600' || a.squawk === '7500' ? 1 : 0;
+          const bEmerg = b.squawk === '7700' || b.squawk === '7600' || b.squawk === '7500' ? 1 : 0;
+          if (aEmerg !== bEmerg) return bEmerg - aEmerg;
+          const aFlag = (a.isLadd ? 2 : 0) + (a.isMilitary ? 1 : 0) + (a.isPia ? 1 : 0);
+          const bFlag = (b.isLadd ? 2 : 0) + (b.isMilitary ? 1 : 0) + (b.isPia ? 1 : 0);
+          if (aFlag !== bFlag) return bFlag - aFlag;
+          if (a.onGround !== b.onGround) return a.onGround ? 1 : -1;
+          return 0;
+        })
+        .slice(0, 50000);
+
+      for (const f of flights) {
+        recordFlightBreadcrumb(f);
+        if (includeTrails || isFlaggedOrEmergency(f)) {
+          const history = flightTrailHistory.get(f.icao24 || f.id);
+          if (history && history.length > 1) {
+            f.trail = history.slice(-40);
+          }
+        }
+      }
+
+      const providers: ProviderStatus[] = [
+        fr24Res.status,
+        adsbLaddRes.status,
+        adsbMilRes.status,
+        adsbFiRes.status,
+        adsbRes.status,
+        variFlightRes.status,
+        airNavRes.status,
+        openSkyRes.status,
+      ];
+
+      const payload: FlightsResponse = {
+        flights,
+        providers,
+        fetchedAt: Date.now(),
+        bounds: {lamin, lomin, lamax, lomax},
+      };
+
+      if (flights.length > 0) {
+        const writeTs = Date.now();
+        flightsCache.set(key, {ts: writeTs, data: payload});
+        for (const [ck, ce] of flightsCache.entries()) {
+          if (writeTs - ce.ts > 25_000) flightsCache.delete(ck);
+        }
+        if (flightsCache.size > 36) {
+          const oldestKey = flightsCache.keys().next().value;
+          if (oldestKey) flightsCache.delete(oldestKey);
+        }
+        return payload;
+      }
+      if (cached) {
+        return {...cached.data, providers, fromServerCache: true};
+      }
+      return payload;
+    })();
+
+    flightsInFlight.set(key, jobPromise);
+    try {
+      res.json(await jobPromise);
+    } finally {
+      flightsInFlight.delete(key);
+    }
   });
 
   // 1b. Approximate IP Geolocation Fallback
@@ -3119,14 +3198,19 @@ export function createApiRouter(): express.Router {
 
     const cacheKey = icao || `${lat.toFixed(3)},${lon.toFixed(3)}`;
     const cached = surfaceCache.get(cacheKey);
-    const hasOsmContent =
+    const hasFullOsmContent =
+      cached &&
+      cached.data.source === 'osm-overpass' &&
+      cached.data.taxiways.length > 0 &&
+      ((cached.data.terminals?.length ?? 0) > 0 || cached.data.aprons.length > 0);
+    const hasPartialOsmContent =
       cached &&
       cached.data.source === 'osm-overpass' &&
       (cached.data.taxiways.length > 0 ||
         cached.data.runways.length > 0 ||
         cached.data.aprons.length > 0 ||
         (cached.data.terminals?.length ?? 0) > 0);
-    const cacheTtlMs = hasOsmContent ? 86400000 : 12000;
+    const cacheTtlMs = hasFullOsmContent ? 86400000 : hasPartialOsmContent ? 120000 : 12000;
     if (cached && Date.now() - cached.ts < cacheTtlMs) {
       res.json(cached.data);
       return;
@@ -3280,8 +3364,16 @@ export function createApiRouter(): express.Router {
         gates,
         source: osmSucceeded ? 'osm-overpass' : 'catalog',
       };
+      const cachedScore =
+        (cached?.data.terminals?.length ?? 0) * 3 +
+        (cached?.data.taxiways.length ?? 0) +
+        (cached?.data.aprons.length ?? 0);
+      const newScore =
+        (result.terminals?.length ?? 0) * 3 + result.taxiways.length + result.aprons.length;
       if (osmSucceeded || !cached || cached.data.source !== 'osm-overpass') {
-        surfaceCache.set(cacheKey, {ts: Date.now(), data: result});
+        if (!cached || cached.data.source !== 'osm-overpass' || newScore >= cachedScore) {
+          surfaceCache.set(cacheKey, {ts: Date.now(), data: result});
+        }
       }
       return result;
     })();

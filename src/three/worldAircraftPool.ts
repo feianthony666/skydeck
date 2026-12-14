@@ -639,11 +639,13 @@ function getKit(variant: WorldAirframeVariant): SharedClassKit {
 
 const sharedVertexColorMat = new THREE.MeshPhysicalMaterial({
   vertexColors: true,
+  emissive: '#94A3B8',
+  emissiveIntensity: 0.18,
   roughness: 0.22,
   metalness: 0.22,
   clearcoat: 0.92,
   clearcoatRoughness: 0.14,
-  envMapIntensity: 1.35,
+  envMapIntensity: 1.5,
 });
 let sharedTexturedWingMat: THREE.MeshPhysicalMaterial | null = null;
 function getSharedTexturedWingMat(maxAnisotropy: number): THREE.MeshPhysicalMaterial {
@@ -651,45 +653,45 @@ function getSharedTexturedWingMat(maxAnisotropy: number): THREE.MeshPhysicalMate
     sharedTexturedWingMat = new THREE.MeshPhysicalMaterial({
       map: getWingSurfaceTexture(maxAnisotropy),
       color: '#FFFFFF',
-      emissive: '#94A3B8',
-      emissiveIntensity: 0.18,
-      roughness: 0.30,
-      metalness: 0.24,
+      emissive: '#CBD5E1',
+      emissiveIntensity: 0.34,
+      roughness: 0.28,
+      metalness: 0.22,
       clearcoat: 0.45,
       clearcoatRoughness: 0.18,
-      envMapIntensity: 1.35,
+      envMapIntensity: 1.55,
     });
   }
   return sharedTexturedWingMat;
 }
 const sharedAirnavYellowMat = new THREE.MeshPhysicalMaterial({
   color: '#FACC15',
-  emissive: '#B45309',
-  emissiveIntensity: 0.26,
+  emissive: '#CA8A04',
+  emissiveIntensity: 0.38,
   roughness: 0.18,
   metalness: 0.22,
   clearcoat: 0.96,
   clearcoatRoughness: 0.08,
-  envMapIntensity: 1.4,
+  envMapIntensity: 1.55,
 });
 const sharedAirnavTrimMat = new THREE.MeshPhysicalMaterial({
   color: '#EAB308',
-  emissive: '#92400E',
-  emissiveIntensity: 0.22,
+  emissive: '#A16207',
+  emissiveIntensity: 0.30,
   roughness: 0.20,
   metalness: 0.24,
   clearcoat: 0.92,
   clearcoatRoughness: 0.10,
-  envMapIntensity: 1.35,
+  envMapIntensity: 1.5,
 });
 const sharedAirnavSelectedMat = new THREE.MeshPhysicalMaterial({
   color: '#FEF08A',
   emissive: '#D97706',
-  emissiveIntensity: 0.42,
+  emissiveIntensity: 0.48,
   roughness: 0.15,
   metalness: 0.24,
   clearcoat: 0.98,
-  envMapIntensity: 1.45,
+  envMapIntensity: 1.6,
 });
 const sharedIntakeMat = new THREE.MeshStandardMaterial({
   color: '#0F172A',
@@ -735,31 +737,31 @@ function acquireWorldLiveryMaterials(
     const tail = acquireSvgTailSkinTexture(livery, special, maxAnisotropy);
     const fuselageMat = new THREE.MeshStandardMaterial({
       map: fus.texture,
-      emissive: '#E2E8F0',
+      emissive: '#F1F5F9',
       emissiveMap: fus.texture,
-      emissiveIntensity: 0.24,
+      emissiveIntensity: 0.36,
       roughness: 0.22,
       metalness: 0.14,
-      envMapIntensity: 1.35,
+      envMapIntensity: 1.55,
     });
     const tailMat = new THREE.MeshStandardMaterial({
       map: tail.texture,
       color: '#FFFFFF',
       emissive: '#FFFFFF',
       emissiveMap: tail.texture,
-      emissiveIntensity: 0.22,
+      emissiveIntensity: 0.34,
       roughness: 0.24,
       metalness: 0.12,
-      envMapIntensity: 1.3,
+      envMapIntensity: 1.5,
     });
     const trimHex = special?.primaryHex || manifestAirline.primaryHex || livery.tailHex;
     const noseMat = new THREE.MeshStandardMaterial({
       color: trimHex,
       emissive: trimHex,
-      emissiveIntensity: 0.16,
+      emissiveIntensity: 0.28,
       roughness: 0.24,
       metalness: 0.16,
-      envMapIntensity: 1.3,
+      envMapIntensity: 1.45,
     });
     entry = {
       fuselageMat,
@@ -897,7 +899,7 @@ export function buildWorld3DAircraft(
 
   let beaconMesh: THREE.Mesh | undefined;
   if (isSelected || isEmergency) {
-    const haloGeo = new THREE.RingGeometry(2.8, 3.3, 28);
+    const haloGeo = new THREE.RingGeometry(2.15, 2.52, 28);
     haloGeo.rotateX(-Math.PI / 2);
     const halo = new THREE.Mesh(
       haloGeo,

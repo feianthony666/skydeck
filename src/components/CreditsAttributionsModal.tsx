@@ -47,6 +47,12 @@ const ATTRIBUTION_ITEMS = [
     desc: 'MapTiler Base Light/Dark GPU vector tiles, runway/taxiway/apron surfaces, hold-short markings, and optional 3D terminal/city buildings. Airport ground equipment is placed using OpenStreetMap data: (c) OpenStreetMap contributors, ODbL.',
     href: 'https://www.openstreetmap.org/copyright',
   },
+  {
+    name: 'OurAirports & timezonefinder',
+    badge: 'Public Domain / MIT',
+    desc: 'Worldwide airport names, codes and coordinates (OurAirports, public domain) with IANA time zones assigned by timezonefinder, powering the Trips flight log.',
+    href: 'https://ourairports.com/data/',
+  },
 ] as const;
 
 const FLIGHTDECK_MODEL_CREDITS = [

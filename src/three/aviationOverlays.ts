@@ -9,7 +9,34 @@ import type {
   WeatherLayersResponse,
   WeatherOverlaySettings,
 } from '../types/aviation';
+import {latLonAltToGlobeVec3} from './globeEarthEngine';
 import {latToMy, lonToMx, MERCATOR_WORLD_M} from './gpuTileLayer';
+
+const _globeA = new THREE.Vector3();
+const _globeB = new THREE.Vector3();
+
+function pushGlobeLine(
+  verts: number[],
+  lat0: number,
+  lon0: number,
+  lat1: number,
+  lon1: number,
+  altM = 8500,
+) {
+  let dLon = lon1 - lon0;
+  if (dLon > 180) dLon -= 360;
+  else if (dLon < -180) dLon += 360;
+  const dLat = lat1 - lat0;
+  const span = Math.max(Math.abs(dLat), Math.abs(dLon));
+  const steps = Math.max(1, Math.min(24, Math.ceil(span / 4)));
+  for (let s = 0; s < steps; s++) {
+    const t0 = s / steps;
+    const t1 = (s + 1) / steps;
+    latLonAltToGlobeVec3(lat0 + dLat * t0, lon0 + dLon * t0, altM, _globeA);
+    latLonAltToGlobeVec3(lat0 + dLat * t1, lon0 + dLon * t1, altM, _globeB);
+    verts.push(_globeA.x, _globeA.y, _globeA.z, _globeB.x, _globeB.y, _globeB.z);
+  }
+}
 
 function wrapListForAnchor(anchorMx: number): number[] {
   if (anchorMx > 0.62) return [-1, 0, 1, 2];
@@ -298,7 +325,13 @@ export class AviationOverlaysManager {
     });
   }
 
-  public rebuildDayNight(anchorMx: number, anchorMy: number, enabled: boolean, isNightTerrain = false) {
+  public rebuildDayNight(
+    anchorMx: number,
+    anchorMy: number,
+    enabled: boolean,
+    isNightTerrain = false,
+    isGlobe = false,
+  ) {
     disposeGroupChildren(this.dayNightGroup);
     this.dayNightGroup.visible = enabled;
     if (!enabled) return;
@@ -326,6 +359,33 @@ export class AviationOverlaysManager {
     const shadowAlphas: number[] = [];
 
     const clampLat = (v: number) => THREE.MathUtils.clamp(v, -84.5, 84.5);
+
+    if (isGlobe) {
+      let prevTermLat: number | null = null;
+      for (let lon = -180; lon <= 180; lon += 3) {
+        const dLonRad = THREE.MathUtils.degToRad(lon - subLonDeg);
+        const termLat = THREE.MathUtils.radToDeg(Math.atan(-Math.cos(dLonRad) / tanDecl));
+        const cl = clampLat(termLat);
+        if (prevTermLat !== null) {
+          pushGlobeLine(lineVerts, prevTermLat, lon - 3, cl, lon, 9500);
+        }
+        prevTermLat = cl;
+      }
+      const lGeo = new THREE.BufferGeometry();
+      lGeo.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3));
+      const lMat = new THREE.LineBasicMaterial({
+        color: isNightTerrain ? '#D1C6AE' : '#F59E0B',
+        transparent: true,
+        opacity: isNightTerrain ? 0.42 : 0.62,
+        depthTest: true,
+        depthWrite: false,
+      });
+      const lSegs = new THREE.LineSegments(lGeo, lMat);
+      lSegs.renderOrder = -18;
+      lSegs.frustumCulled = false;
+      this.dayNightGroup.add(lSegs);
+      return;
+    }
 
     for (const wrapOffset of wrapListForAnchor(anchorMx)) {
       const bandPts: Array<Array<[number, number]>> = bands.map(() => []);
@@ -425,7 +485,13 @@ export class AviationOverlaysManager {
     this.dayNightGroup.add(sMesh, lSegs);
   }
 
-  public rebuildAtcBoundaries(anchorMx: number, anchorMy: number, enabled: boolean, isNightTerrain: boolean) {
+  public rebuildAtcBoundaries(
+    anchorMx: number,
+    anchorMy: number,
+    enabled: boolean,
+    isNightTerrain: boolean,
+    isGlobe = false,
+  ) {
     disposeGroupChildren(this.atcGroup);
     this.hudFirLabels = [];
     this.atcGroup.visible = enabled;
@@ -441,14 +507,18 @@ export class AviationOverlaysManager {
         for (let i = 0; i < ring.length - 1; i++) {
           const [lat0, lon0] = ring[i];
           const [lat1, rawLon1] = ring[i + 1];
-          const lon1 = unwrapNextLon(lon0, rawLon1);
-          const baseX0 = (lonToMx(lon0) - anchorMx) * MERCATOR_WORLD_M;
-          const z0 = (latToMy(lat0) - anchorMy) * MERCATOR_WORLD_M;
-          const baseX1 = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
-          const z1 = (latToMy(lat1) - anchorMy) * MERCATOR_WORLD_M;
-          for (const wrap of wraps) {
-            const shift = wrap * MERCATOR_WORLD_M;
-            target.push(baseX0 + shift, 0.35, z0, baseX1 + shift, 0.35, z1);
+          if (isGlobe) {
+            pushGlobeLine(target, lat0, lon0, lat1, rawLon1, 7500);
+          } else {
+            const lon1 = unwrapNextLon(lon0, rawLon1);
+            const baseX0 = (lonToMx(lon0) - anchorMx) * MERCATOR_WORLD_M;
+            const z0 = (latToMy(lat0) - anchorMy) * MERCATOR_WORLD_M;
+            const baseX1 = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
+            const z1 = (latToMy(lat1) - anchorMy) * MERCATOR_WORLD_M;
+            for (const wrap of wraps) {
+              const shift = wrap * MERCATOR_WORLD_M;
+              target.push(baseX0 + shift, 0.35, z0, baseX1 + shift, 0.35, z1);
+            }
           }
         }
       }
@@ -468,7 +538,7 @@ export class AviationOverlaysManager {
         color: isNightTerrain ? '#BAC4CF' : '#0369A1',
         transparent: true,
         opacity: isNightTerrain ? 0.34 : 0.62,
-        depthTest: false,
+        depthTest: isGlobe,
         depthWrite: false,
       });
       const segs = new THREE.LineSegments(geo, mat);
@@ -484,7 +554,7 @@ export class AviationOverlaysManager {
         color: isNightTerrain ? '#A8B7C4' : '#0284C7',
         transparent: true,
         opacity: isNightTerrain ? 0.28 : 0.48,
-        depthTest: false,
+        depthTest: isGlobe,
         depthWrite: false,
       });
       const segs = new THREE.LineSegments(geo, mat);
@@ -499,6 +569,7 @@ export class AviationOverlaysManager {
     anchorMy: number,
     enabled: boolean,
     isNightTerrain = false,
+    isGlobe = false,
   ) {
     disposeGroupChildren(this.oceanicGroup);
     this.hudOceanicLabels = [];
@@ -516,20 +587,29 @@ export class AviationOverlaysManager {
         trk.direction === 'east' ? eastVerts : trk.direction === 'west' ? westVerts : bothVerts;
       for (let i = 0; i < trk.points.length; i++) {
         const pt = trk.points[i];
-        const baseWx = (lonToMx(pt.lon) - anchorMx) * MERCATOR_WORLD_M;
-        const wz = (latToMy(pt.lat) - anchorMy) * MERCATOR_WORLD_M;
-        for (const wrap of wraps) {
-          nodePositions.push(baseWx + wrap * MERCATOR_WORLD_M, 0.55, wz);
-        }
-
-        if (i < trk.points.length - 1) {
-          const nxt = trk.points[i + 1];
-          const lon1 = unwrapNextLon(pt.lon, nxt.lon);
-          const baseNx = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
-          const nz = (latToMy(nxt.lat) - anchorMy) * MERCATOR_WORLD_M;
+        if (isGlobe) {
+          latLonAltToGlobeVec3(pt.lat, pt.lon, 11000, _globeA);
+          nodePositions.push(_globeA.x, _globeA.y, _globeA.z);
+          if (i < trk.points.length - 1) {
+            const nxt = trk.points[i + 1];
+            pushGlobeLine(target, pt.lat, pt.lon, nxt.lat, nxt.lon, 10500);
+          }
+        } else {
+          const baseWx = (lonToMx(pt.lon) - anchorMx) * MERCATOR_WORLD_M;
+          const wz = (latToMy(pt.lat) - anchorMy) * MERCATOR_WORLD_M;
           for (const wrap of wraps) {
-            const shift = wrap * MERCATOR_WORLD_M;
-            target.push(baseWx + shift, 0.5, wz, baseNx + shift, 0.5, nz);
+            nodePositions.push(baseWx + wrap * MERCATOR_WORLD_M, 0.55, wz);
+          }
+
+          if (i < trk.points.length - 1) {
+            const nxt = trk.points[i + 1];
+            const lon1 = unwrapNextLon(pt.lon, nxt.lon);
+            const baseNx = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
+            const nz = (latToMy(nxt.lat) - anchorMy) * MERCATOR_WORLD_M;
+            for (const wrap of wraps) {
+              const shift = wrap * MERCATOR_WORLD_M;
+              target.push(baseWx + shift, 0.5, wz, baseNx + shift, 0.5, nz);
+            }
           }
         }
       }
@@ -556,7 +636,7 @@ export class AviationOverlaysManager {
         color,
         transparent: true,
         opacity: isNightTerrain ? 0.5 : 0.9,
-        depthTest: false,
+        depthTest: isGlobe,
         depthWrite: false,
       });
       const segs = new THREE.LineSegments(geo, mat);
@@ -576,7 +656,7 @@ export class AviationOverlaysManager {
         color: isNightTerrain ? '#D1D5DB' : '#F8FAFC',
         size: isNightTerrain ? 4 : 5,
         sizeAttenuation: false,
-        depthTest: false,
+        depthTest: isGlobe,
         depthWrite: false,
       });
       const pts = new THREE.Points(pGeo, pMat);
@@ -769,7 +849,13 @@ export class AviationOverlaysManager {
     }
   }
 
-  public rebuildTimeZones(anchorMx: number, anchorMy: number, enabled: boolean, isNightTerrain: boolean) {
+  public rebuildTimeZones(
+    anchorMx: number,
+    anchorMy: number,
+    enabled: boolean,
+    isNightTerrain: boolean,
+    isGlobe = false,
+  ) {
     disposeGroupChildren(this.timezoneGroup);
     this.hudTimezoneLabels = [];
     this.timezoneGroup.visible = enabled;
@@ -785,14 +871,18 @@ export class AviationOverlaysManager {
         for (let i = 0; i < ring.length - 1; i++) {
           const [lat0, lon0] = ring[i];
           const [lat1, rawLon1] = ring[i + 1];
-          const lon1 = unwrapNextLon(lon0, rawLon1);
-          const x0 = (lonToMx(lon0) - anchorMx) * MERCATOR_WORLD_M;
-          const z0 = (latToMy(lat0) - anchorMy) * MERCATOR_WORLD_M;
-          const x1 = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
-          const z1 = (latToMy(lat1) - anchorMy) * MERCATOR_WORLD_M;
-          for (const wrap of wraps) {
-            const shift = wrap * MERCATOR_WORLD_M;
-            verts.push(x0 + shift, 0.28, z0, x1 + shift, 0.28, z1);
+          if (isGlobe) {
+            pushGlobeLine(verts, lat0, lon0, lat1, rawLon1, 6500);
+          } else {
+            const lon1 = unwrapNextLon(lon0, rawLon1);
+            const x0 = (lonToMx(lon0) - anchorMx) * MERCATOR_WORLD_M;
+            const z0 = (latToMy(lat0) - anchorMy) * MERCATOR_WORLD_M;
+            const x1 = (lonToMx(lon1) - anchorMx) * MERCATOR_WORLD_M;
+            const z1 = (latToMy(lat1) - anchorMy) * MERCATOR_WORLD_M;
+            for (const wrap of wraps) {
+              const shift = wrap * MERCATOR_WORLD_M;
+              verts.push(x0 + shift, 0.28, z0, x1 + shift, 0.28, z1);
+            }
           }
         }
       }
@@ -817,8 +907,8 @@ export class AviationOverlaysManager {
       const mat = new THREE.LineBasicMaterial({
         color: isNightTerrain ? '#C9C4B8' : '#B45309',
         transparent: true,
-        opacity: isNightTerrain ? 0.25 : 0.42,
-        depthTest: false,
+        opacity: isNightTerrain ? 0.28 : 0.44,
+        depthTest: isGlobe,
         depthWrite: false,
       });
       const segs = new THREE.LineSegments(geo, mat);
@@ -828,15 +918,20 @@ export class AviationOverlaysManager {
     }
   }
 
+  public rebuildEnrouteVisible(visible: boolean) {
+    this.airwaysGroup.visible = visible;
+    this.waypointsGroup.visible = visible;
+  }
+
   public rebuildWeatherLayers(
     anchorMx: number,
     anchorMy: number,
-    opts: {wxLayers: WeatherOverlaySettings; zoom: number; isNightTerrain: boolean},
+    opts: {wxLayers: WeatherOverlaySettings; zoom: number; isNightTerrain: boolean; isGlobe?: boolean},
   ) {
     disposeGroupChildren(this.wxGroup);
     this.hudWxLabels = [];
     const data = this.wxLayersData;
-    const {wxLayers, zoom, isNightTerrain} = opts;
+    const {wxLayers, zoom, isNightTerrain, isGlobe = false} = opts;
     if (!data) return;
     const wraps = wrapListForAnchor(anchorMx);
 
@@ -846,14 +941,18 @@ export class AviationOverlaysManager {
       for (let i = 0; i < coords.length; i++) {
         const a = coords[i];
         const b = coords[(i + 1) % coords.length];
-        const bLon = unwrapNextLon(a[1], b[1]);
-        const x0 = (lonToMx(a[1]) - anchorMx) * MERCATOR_WORLD_M;
-        const z0 = (latToMy(a[0]) - anchorMy) * MERCATOR_WORLD_M;
-        const x1 = (lonToMx(bLon) - anchorMx) * MERCATOR_WORLD_M;
-        const z1 = (latToMy(b[0]) - anchorMy) * MERCATOR_WORLD_M;
-        for (const wrap of wraps) {
-          const shift = wrap * MERCATOR_WORLD_M;
-          verts.push(x0 + shift, y, z0, x1 + shift, y, z1);
+        if (isGlobe) {
+          pushGlobeLine(verts, a[0], a[1], b[0], b[1], 11500);
+        } else {
+          const bLon = unwrapNextLon(a[1], b[1]);
+          const x0 = (lonToMx(a[1]) - anchorMx) * MERCATOR_WORLD_M;
+          const z0 = (latToMy(a[0]) - anchorMy) * MERCATOR_WORLD_M;
+          const x1 = (lonToMx(bLon) - anchorMx) * MERCATOR_WORLD_M;
+          const z1 = (latToMy(b[0]) - anchorMy) * MERCATOR_WORLD_M;
+          for (const wrap of wraps) {
+            const shift = wrap * MERCATOR_WORLD_M;
+            verts.push(x0 + shift, y, z0, x1 + shift, y, z1);
+          }
         }
       }
       if (verts.length === 0) return;
@@ -863,7 +962,7 @@ export class AviationOverlaysManager {
         color,
         transparent: true,
         opacity,
-        depthTest: false,
+        depthTest: isGlobe,
         depthWrite: false,
       });
       const segs = new THREE.LineSegments(geo, mat);
@@ -878,7 +977,7 @@ export class AviationOverlaysManager {
       for (const fz of fogZones) {
         if (fz.coords && fz.coords.length >= 2) {
           drawPolyRing(fz.coords, isNightTerrain ? '#CBD5E1' : '#64748B', 0.72, 0.65);
-          if (fz.coords.length >= 3) {
+          if (!isGlobe && fz.coords.length >= 3) {
             let prevLo = fz.coords[0][1];
             const shapePts = fz.coords.map(([la, lo], i) => {
               const uLo = i === 0 ? lo : unwrapNextLon(prevLo, lo);
@@ -925,9 +1024,9 @@ export class AviationOverlaysManager {
       }
     }
 
-    // 3. Wind Barbs (World-space staff + speed pennants/feathers, always crisp at any zoom)
+    // 3. Wind Barbs (World-space staff + speed pennants/feathers in regional view)
     const windGrid = data.windGrid ?? [];
-    if (wxLayers.windBarbs && windGrid.length > 0) {
+    if (!isGlobe && wxLayers.windBarbs && windGrid.length > 0) {
       const barbVerts: number[] = [];
       const pxToM = MERCATOR_WORLD_M / (256 * Math.pow(2, zoom));
       const staffLen = 28 * pxToM;
@@ -1004,7 +1103,7 @@ export class AviationOverlaysManager {
 
     // 4. Hazard Point Markers (Volcanic Eruptions, PIREPs/AIREPs, Lightning, METAR Fog)
     const volcanicItems = data.volcanic ?? [];
-    if (wxLayers.volcanic && volcanicItems.length > 0) {
+    if (!isGlobe && wxLayers.volcanic && volcanicItems.length > 0) {
       const ringVerts: number[] = [];
       const pxToM = MERCATOR_WORLD_M / (256 * Math.pow(2, zoom));
       const rOuter = 13 * pxToM;
@@ -1056,10 +1155,15 @@ export class AviationOverlaysManager {
       if (!grp.enabled || grp.items.length === 0) continue;
       const pos: number[] = [];
       for (const mk of grp.items) {
-        const baseX = (lonToMx(mk.lon) - anchorMx) * MERCATOR_WORLD_M;
-        const z = (latToMy(mk.lat) - anchorMy) * MERCATOR_WORLD_M;
-        for (const wrap of wraps) {
-          pos.push(baseX + wrap * MERCATOR_WORLD_M, 1.25, z);
+        if (isGlobe) {
+          latLonAltToGlobeVec3(mk.lat, mk.lon, 13000, _globeA);
+          pos.push(_globeA.x, _globeA.y, _globeA.z);
+        } else {
+          const baseX = (lonToMx(mk.lon) - anchorMx) * MERCATOR_WORLD_M;
+          const z = (latToMy(mk.lat) - anchorMy) * MERCATOR_WORLD_M;
+          for (const wrap of wraps) {
+            pos.push(baseX + wrap * MERCATOR_WORLD_M, 1.25, z);
+          }
         }
         if (this.hudWxLabels.length < 56) {
           this.hudWxLabels.push({
@@ -1077,7 +1181,7 @@ export class AviationOverlaysManager {
         color: grp.color,
         size: grp.size,
         sizeAttenuation: false,
-        depthTest: false,
+        depthTest: isGlobe,
         depthWrite: false,
       });
       const pts = new THREE.Points(geo, mat);

@@ -258,7 +258,7 @@ export function buildMsfsEnvironmentEngine(
   const moonDirection = new THREE.Vector3(-0.35, 0.5, 0.65).normalize();
 
   // 1. Custom GLSL Rayleigh + Mie Scattering Sky Dome with Sun, Moon, Horizon & Stars
-  const skyGeo = new THREE.SphereGeometry(28000, 40, 26);
+  const skyGeo = new THREE.SphereGeometry(62000, 40, 26);
   const skyMat = createAtmosphereSkyMaterial();
   const skyDome = new THREE.Mesh(skyGeo, skyMat);
   skyDome.frustumCulled = false;
@@ -419,7 +419,7 @@ export function buildMsfsEnvironmentEngine(
       const fx = opts.focusPos?.x ?? 0;
       const fy = opts.focusPos?.y ?? 0;
       const fz = opts.focusPos?.z ?? 0;
-      skyDome.position.set(fx, 0, fz);
+      skyDome.position.set(fx, fy * 0.96, fz);
 
       // Solar / Lunar Directional Light + Dynamic Tight Tracking Shadow Frustum
       sunLight.target.position.set(fx, Math.max(0, fy * 0.2), fz);
@@ -465,8 +465,7 @@ export function buildMsfsEnvironmentEngine(
         .lerp(colCloudNight, nightFactor * 0.88);
       cloudMat.opacity = THREE.MathUtils.lerp(0.45, 0.86, overcast);
 
-      const altDropY = opts.altitudeFt * 0.3048;
-      cloudMesh.position.y = -altDropY;
+      cloudMesh.position.y = 0;
       let drawn = 0;
       for (let i = 0; i < CLOUD_COUNT; i++) {
         const s = cloudSeeds[i];

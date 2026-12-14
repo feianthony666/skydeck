@@ -606,16 +606,16 @@ export class GpuTileManager {
 
     // Vector tiles max out at z=15 on MapTiler v4 and scale seamlessly via GPU vector ribbons from z=15..19.2!
     let baseZ = Math.max(2, Math.min(15, Math.round(zoom)));
-    const tiltFactor = pitchDeg > 55 ? 2.15 : pitchDeg > 18 ? 1.55 : 1.18;
+    const tiltFactor = pitchDeg > 55 ? 2.25 : pitchDeg > 18 ? 1.65 : 1.25;
     const baseSpanMerc = Math.pow(2, -zoom) * 2.25;
-    const halfSpanX = baseSpanMerc * Math.max(1.25, aspect * 0.98) * tiltFactor;
-    const halfSpanY = baseSpanMerc * (pitchDeg > 55 ? 2.25 : pitchDeg > 18 ? 1.65 : 1.18);
+    const halfSpanX = baseSpanMerc * Math.max(1.38, aspect * 1.12) * tiltFactor;
+    const halfSpanY = baseSpanMerc * (pitchDeg > 55 ? 2.35 : pitchDeg > 18 ? 1.7 : 1.22);
 
     while (baseZ > 2) {
       const n = 1 << baseZ;
       const cols = Math.ceil(halfSpanX * 2 * n) + 2;
       const rows = Math.ceil(halfSpanY * 2 * n) + 2;
-      if (cols * rows <= 64) break;
+      if (cols * rows <= 72) break;
       baseZ--;
     }
 

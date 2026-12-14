@@ -274,6 +274,18 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
     const terrainGroup = new THREE.Group();
     worldSpace.add(terrainGroup);
 
+    const baseGroundGeo = new THREE.CircleGeometry(65000, 48);
+    baseGroundGeo.rotateX(-Math.PI / 2);
+    const baseGroundMat = new THREE.MeshStandardMaterial({
+      color: '#1b352c',
+      roughness: 0.96,
+      metalness: 0.02,
+    });
+    const baseGroundMesh = new THREE.Mesh(baseGroundGeo, baseGroundMat);
+    baseGroundMesh.position.y = -6.0;
+    baseGroundMesh.receiveShadow = true;
+    terrainGroup.add(baseGroundMesh);
+
     const terrainMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.92,
@@ -418,12 +430,15 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
     };
 
     const domEl = renderer.domElement;
+    domEl.style.display = 'block';
+    domEl.style.width = '100%';
+    domEl.style.height = '100%';
     domEl.style.touchAction = 'none';
     domEl.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
-    domEl.addEventListener('wheel', onWheel, {passive: false});
+    host.addEventListener('wheel', onWheel, {passive: false});
     domEl.addEventListener('dblclick', onDblClick);
 
     const onResize = () => {
@@ -528,8 +543,11 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
     // Pre-allocated scratch vectors (ZERO allocations inside tick!)
     const camTargetPos = new THREE.Vector3();
     const camLookTarget = new THREE.Vector3();
-    const camCurPos = new THREE.Vector3(-0.56, 1.44, 0.04);
-    const camCurLook = new THREE.Vector3(-0.46, 1.16, -8.5);
+    const camCurPos = new THREE.Vector3(-0.56, 1.46, 0.04);
+    const camCurLook = new THREE.Vector3(-0.46, 1.24, -10.0);
+    const localLookVec = new THREE.Vector3();
+    const localLookMat = new THREE.Matrix4();
+    const LOCAL_UP = new THREE.Vector3(0, 1, 0);
     const seenTraffic = new Set<string>();
     const clock = new THREE.Clock();
     let avionicsTimer = 0;
@@ -716,15 +734,17 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       const effYaw = baseYaw - yawOffset;
       const effPitch = THREE.MathUtils.clamp(basePitch + pitchOffset, -1.42, 1.42);
       const cosP = Math.cos(effPitch);
-      camera.lookAt(
+      localLookVec.set(
         camCurPos.x + Math.sin(effYaw) * cosP * 10,
         camCurPos.y + Math.sin(effPitch) * 10,
         camCurPos.z + Math.cos(effYaw) * cosP * 10,
       );
+      localLookMat.lookAt(camCurPos, localLookVec, LOCAL_UP);
+      camera.quaternion.setFromRotationMatrix(localLookMat);
 
       const targetFov = THREE.MathUtils.clamp(targetFovRef.current, 24, 105);
-      if (Math.abs(camera.fov - targetFov) > 0.05) {
-        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 12, dt);
+      if (Math.abs(camera.fov - targetFov) > 0.01) {
+        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 14, dt);
         camera.updateProjectionMatrix();
       }
 
@@ -864,6 +884,7 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       domEl.removeEventListener('wheel', onWheel);
+      host.removeEventListener('wheel', onWheel);
       domEl.removeEventListener('dblclick', onDblClick);
 
       for (const h of trafficHandles.values()) {
@@ -872,6 +893,8 @@ export const CockpitView: React.FC<CockpitViewProps> = ({
       }
       trafficHandles.clear();
       if (terrainMesh) terrainMesh.geometry.dispose();
+      baseGroundGeo.dispose();
+      baseGroundMat.dispose();
       terrainMat.dispose();
       buildingsMgr.dispose();
       apronRefs.dispose();
